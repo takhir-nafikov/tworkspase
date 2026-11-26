@@ -14,6 +14,7 @@
     "@codemirror/lang-markdown": "^6.3.2",
     "@likecoin/epub-ts": "0.7.4",
     "@tauri-apps/api": "^2.0.0",
+    "@tauri-apps/plugin-dialog": "2.7.3",
     "codemirror": "^6.0.1",
     "dockview": "^8.6.0",
     "pdfjs-dist": "6.5.438",

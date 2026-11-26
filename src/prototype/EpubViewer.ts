@@ -1,4 +1,5 @@
 import type { Book, NavItem, Rendition } from '@likecoin/epub-ts';
+import type { Translate } from '../i18n';
 
 export class EpubViewer {
   readonly element = document.createElement('section');
@@ -10,26 +11,29 @@ export class EpubViewer {
   private readonly tocSelect = document.createElement('select');
   private readonly status = document.createElement('p');
   private readonly readerHost = document.createElement('div');
+  private readonly previousButton = document.createElement('button');
+  private readonly nextButton = document.createElement('button');
 
-  constructor() {
+  constructor(private readonly t: Translate) {
     this.element.className = 'epub-viewer';
     this.fileInput.type = 'file';
     this.fileInput.accept = '.epub,application/epub+zip';
-    this.fileInput.setAttribute('aria-label', 'Выбрать EPUB-файл');
+    this.fileInput.setAttribute('aria-label', t('loadEpub'));
     this.tocSelect.disabled = true;
-    this.tocSelect.setAttribute('aria-label', 'Оглавление EPUB');
+    this.tocSelect.setAttribute('aria-label', t('epubToc'));
     this.status.className = 'epub-status';
-    this.status.textContent = 'Выберите EPUB. Файл обрабатывается локально.';
+    this.status.textContent = t('epubLocal');
     this.readerHost.className = 'epub-reader-host';
 
     const toolbar = document.createElement('div');
     toolbar.className = 'epub-toolbar';
-    toolbar.append(
-      this.fileInput,
-      this.tocSelect,
-      this.button('‹', () => void this.turnPage(-1), 'Предыдущая страница'),
-      this.button('›', () => void this.turnPage(1), 'Следующая страница'),
-    );
+    this.previousButton.textContent = '‹';
+    this.previousButton.setAttribute('aria-label', t('previousPage'));
+    this.previousButton.addEventListener('click', () => void this.turnPage(-1));
+    this.nextButton.textContent = '›';
+    this.nextButton.setAttribute('aria-label', t('nextPage'));
+    this.nextButton.addEventListener('click', () => void this.turnPage(1));
+    toolbar.append(this.fileInput, this.tocSelect, this.previousButton, this.nextButton);
     this.element.append(toolbar, this.status, this.readerHost);
 
     this.fileInput.addEventListener('change', this.onFileSelected);
@@ -42,6 +46,16 @@ export class EpubViewer {
     this.fileInput.removeEventListener('change', this.onFileSelected);
     this.tocSelect.removeEventListener('change', this.onTocSelected);
     this.clearBook();
+  }
+
+  updateLocale() {
+    this.fileInput.setAttribute('aria-label', this.t('loadEpub'));
+    this.tocSelect.setAttribute('aria-label', this.t('epubToc'));
+    this.previousButton.setAttribute('aria-label', this.t('previousPage'));
+    this.nextButton.setAttribute('aria-label', this.t('nextPage'));
+    const placeholder = this.tocSelect.options[0];
+    if (placeholder) placeholder.textContent = this.t('toc');
+    this.status.textContent = this.book ? this.t('epubSecurity') : this.t('epubLocal');
   }
 
   private button(label: string, action: () => void, ariaLabel = label) {
@@ -73,7 +87,7 @@ export class EpubViewer {
     const sequence = ++this.loadSequence;
     const startedAt = performance.now();
     this.clearBook();
-    this.status.textContent = `Открываем ${file.name}…`;
+    this.status.textContent = `${this.t('loading')} ${file.name}…`;
 
     try {
       const [{ default: ePub }, data] = await Promise.all([
@@ -104,11 +118,11 @@ export class EpubViewer {
 
       this.populateTableOfContents(book.navigation.toc);
       const title = book.packaging.metadata.title;
-      this.status.textContent = `${title ? `${title} · ` : ''}первая глава ${(performance.now() - startedAt).toFixed(1)} мс; EPUB локальный, скрипты и popups отключены`;
+      this.status.textContent = `${title ? `${title} · ` : ''}${(performance.now() - startedAt).toFixed(1)} ms; ${this.t('epubSecurity')}`;
     } catch (error) {
       if (!this.disposed && sequence === this.loadSequence) {
         this.clearBook();
-        this.status.textContent = `Не удалось открыть EPUB: ${String(error)}`;
+        this.status.textContent = `${this.t('epubOpenError')}: ${String(error)}`;
       }
     }
   }
@@ -117,7 +131,7 @@ export class EpubViewer {
     this.tocSelect.replaceChildren();
     const placeholder = document.createElement('option');
     placeholder.value = '';
-    placeholder.textContent = 'Оглавление';
+    placeholder.textContent = this.t('toc');
     this.tocSelect.append(placeholder);
 
     const addItems = (entries: NavItem[], depth: number) => {
@@ -137,7 +151,7 @@ export class EpubViewer {
     const href = this.tocSelect.value;
     if (!href || !this.rendition) return;
     void this.rendition.display(href).catch((error: unknown) => {
-      this.status.textContent = `Не удалось открыть раздел: ${String(error)}`;
+      this.status.textContent = `${this.t('openSectionError')}: ${String(error)}`;
     });
   };
 
@@ -147,7 +161,7 @@ export class EpubViewer {
       if (direction < 0) await this.rendition.prev();
       else await this.rendition.next();
     } catch (error) {
-      this.status.textContent = `Не удалось перейти по книге: ${String(error)}`;
+      this.status.textContent = `${this.t('turnPageError')}: ${String(error)}`;
     }
   }
 }

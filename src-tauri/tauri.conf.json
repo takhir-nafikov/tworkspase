@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "T Workspace Prototype",
+  "productName": "T Workspace",
   "version": "0.1.0",
   "identifier": "dev.tworkspace.prototype",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "T Workspace — прототип этапа 0",
+        "title": "T Workspace",
         "width": 1280,
         "height": 800,
         "minWidth": 760,

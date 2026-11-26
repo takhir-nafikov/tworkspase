@@ -1,314 +1,817 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
-  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-  import { createDockview, themeLight, type IContentRenderer, type GroupPanelPartInitParameters } from 'dockview';
+  import { createDockview, themeDark, themeLight, type IContentRenderer, type GroupPanelPartInitParameters } from 'dockview';
   import { EditorView, basicSetup } from 'codemirror';
   import { markdown } from '@codemirror/lang-markdown';
-  import { PdfViewer } from './prototype/PdfViewer';
-  import { EpubViewer } from './prototype/EpubViewer';
+  import { translate, type Locale, type MessageKey, type Translate } from './i18n';
 
-  let dockHost: HTMLDivElement;
-  let ipcMessage = 'IPC ещё не проверен';
-  let ipcBusy = false;
-  let taskRunning = false;
-  let taskMessage = 'Отменяемая фоновая задача не запускалась';
+  let dockHost = $state<HTMLDivElement>();
+  let locale = $state<Locale>('ru');
+  let themeMode = $state<'system' | 'light' | 'dark'>('system');
+  let projectSummary = $state<ProjectSummary | undefined>();
+  let recentProjects = $state<string[]>([]);
+  let projectName = $state('');
+  let projectError = $state('');
+  let projectBusy = $state(false);
+  let entries = $state<ProjectEntry[]>([]);
+  let expandedFolders = $state<Record<string, boolean>>({ originals: true, translations: true, exports: true });
+  let documentStatus = $state('');
   let dockviewApi: ReturnType<typeof createDockview> | undefined;
   let panelSequence = 2;
+  let treeRefreshTimer: ReturnType<typeof setInterval> | undefined;
+  let sessionSaveTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const sampleMarkdown = `# Прототип рабочего пространства
+  type ProjectSummary = { path: string; manifest: { schema_version: number; name: string } };
+  type GlobalSettings = { schema_version: number; locale: Locale; theme: 'system' | 'light' | 'dark'; recent_projects: string[] };
+  type ProjectEntry = { relative_path: string; name: string; directory: boolean };
+  type RecoveryDraft = { relative_path: string; content: string; saved_unix_ms: number };
+  type WorkspaceSession = { schema_version: number; layout: Record<string, unknown> | null };
+  const t: Translate = (key: MessageKey) => translate(locale, key);
 
-Это редактируемая Markdown-панель на CodeMirror 6.
+  function documentErrorText(error: unknown) {
+    const code = String(error);
+    if (code === 'external_change_conflict') return t('documentConflict');
+    if (code === 'document_not_found') return t('documentUnavailable');
+    if (code === 'document_already_exists') return t('documentAlreadyExists');
+    if (code === 'unsupported_format') return t('documentUnsupported');
+    return t('documentError');
+  }
 
-## Проверки этапа 0
-
-- Сохранить состояние двух панелей
-- Проверить IPC между Svelte и Rust
-- Открывать TXT, Markdown, PDF, EPUB и FB2 в универсальных вкладках
-`;
+  function projectErrorText(error: unknown) {
+    const code = String(error);
+    if (code === 'invalid_name') return t('projectInvalidName');
+    if (code === 'already_exists') return t('projectAlreadyExists');
+    if (code === 'not_project') return t('projectNotFound');
+    if (code === 'invalid_manifest') return t('projectInvalidManifest');
+    if (code.startsWith('unsupported_schema:')) return t('projectUnsupportedSchema');
+    if (code === 'missing_project_directory') return t('projectMissingDirectory');
+    if (code === 'invalid_settings') return t('projectInvalidSettings');
+    return t('projectIoError');
+  }
 
   class DocumentPanel implements IContentRenderer {
     readonly element = document.createElement('div');
     private editor?: EditorView;
-    private pdfViewer?: PdfViewer;
-    private epubViewer?: EpubViewer;
-    private documentApi?: GroupPanelPartInitParameters['api'];
-    private documentInput?: HTMLInputElement;
-    private documentBody?: HTMLDivElement;
+    private api?: GroupPanelPartInitParameters['api'];
+    private path?: string;
+    private baseline?: string;
+    private editable = false;
+    private dirty = false;
+    private externalChange = false;
+    private failedConflict = false;
+    private statusNode?: HTMLSpanElement;
+    private body?: HTMLDivElement;
+    private modeButton?: HTMLButtonElement;
+    private reloadButton?: HTMLButtonElement;
+    private findButton?: HTMLButtonElement;
+    private saveButton?: HTMLButtonElement;
+    private searchButton?: HTMLButtonElement;
+    private searchInput?: HTMLInputElement;
+    private searchCount?: HTMLSpanElement;
+    private searchControls?: HTMLDivElement;
+    private formatButtons: HTMLButtonElement[] = [];
+    private saveTimer?: ReturnType<typeof setTimeout>;
+    private recoveryTimer?: ReturnType<typeof setTimeout>;
+    private revisionTimer?: ReturnType<typeof setInterval>;
+    private scrollSaveTimer?: ReturnType<typeof setTimeout>;
+    private navigationSequence = 0;
+    private saveInFlight?: Promise<void>;
+    private recoveryInFlight: Promise<void> = Promise.resolve();
+    private recoverySequence = 0;
+    private lastRevision = 0;
+    private disposed = false;
+    private readonly readOnlyKeydown = (event: Event) => {
+      if (this.editable || !(event instanceof KeyboardEvent)) return;
+      const key = event.key.toLowerCase();
+      const safeShortcut = (event.ctrlKey || event.metaKey) && ['a', 'c', 'f'].includes(key);
+      const blocked = !safeShortcut && (key.length === 1 || ['backspace', 'delete', 'enter', 'tab'].includes(key)
+        || (event.ctrlKey || event.metaKey));
+      if (blocked) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    private readonly readOnlyInput = (event: Event) => {
+      if (!this.editable) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
 
     init(parameters: GroupPanelPartInitParameters) {
-      const mode = String(parameters.params?.mode ?? 'read');
-      this.documentApi = parameters.api;
-      this.element.className = `document-panel ${mode === 'edit' ? 'document-panel--edit' : ''}`;
-
-      if (mode === 'edit') {
-        const toolbar = document.createElement('div');
-        toolbar.className = 'editor-prototype-toolbar';
-        const measureButton = document.createElement('button');
-        const measureResult = document.createElement('span');
-        measureButton.type = 'button';
-        measureButton.textContent = 'Загрузить Markdown 1 МБ';
-        measureButton.addEventListener('click', () => {
-          const targetBytes = 1024 * 1024;
-          const paragraph = 'Пример большого Markdown-документа: проверка набора текста, выделения и прокрутки.\n\n';
-          const paragraphBytes = new TextEncoder().encode(paragraph).byteLength;
-          const content = paragraph.repeat(Math.floor(targetBytes / paragraphBytes)) + 'x'.repeat(targetBytes % paragraphBytes);
-          const startedAt = performance.now();
-          this.editor?.dispatch({ changes: { from: 0, to: this.editor.state.doc.length, insert: content } });
-          const dispatchMs = performance.now() - startedAt;
-          requestAnimationFrame(() => requestAnimationFrame(() => {
-            measureResult.textContent = `1 024 КиБ · dispatch ${dispatchMs.toFixed(1)} мс · кадр ${(performance.now() - startedAt).toFixed(1)} мс`;
-          }));
-        });
-        toolbar.append(measureButton, measureResult);
-        const editorHost = document.createElement('div');
-        editorHost.className = 'editor-host';
-        this.editor = new EditorView({
-          doc: sampleMarkdown,
-          extensions: [basicSetup, markdown()],
-          parent: editorHost,
-        });
-        this.element.append(toolbar, editorHost);
-        return;
+      this.api = parameters.api;
+      this.element.className = 'document-panel document-panel--universal';
+      const toolbar = document.createElement('div');
+      toolbar.className = 'document-toolbar';
+      this.modeButton = document.createElement('button');
+      this.modeButton.type = 'button';
+      this.modeButton.addEventListener('click', this.toggleMode);
+      this.modeButton.disabled = true;
+      for (const [label, prefix, suffix, block, key] of [
+        ['B', '**', '**', false, 'formatBold'],
+        ['I', '*', '*', false, 'formatItalic'],
+        ['H', '## ', '', true, 'formatHeading'],
+        ['•', '- ', '', true, 'formatList'],
+        ['❞', '> ', '', true, 'formatQuote'],
+        ['<>', '`', '`', false, 'formatCode'],
+        ['🔗', '[', '](url)', false, 'formatLink'],
+      ] as const) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.dataset.labelKey = key;
+        button.setAttribute('aria-label', t(key));
+        button.addEventListener('click', () => this.applyFormatting(prefix, suffix, block));
+        this.formatButtons.push(button);
       }
-      this.createDocumentPicker();
+      const findButton = document.createElement('button');
+      findButton.type = 'button';
+      findButton.textContent = t('findInDocument');
+      this.findButton = findButton;
+      findButton.title = t('findInDocument');
+      findButton.addEventListener('click', this.openSearch);
+      this.searchButton = findButton;
+      const saveButton = document.createElement('button');
+      saveButton.type = 'button';
+      saveButton.textContent = t('saveDocument');
+      this.saveButton = saveButton;
+      saveButton.addEventListener('click', () => void this.saveNow());
+      this.statusNode = document.createElement('span');
+      this.reloadButton = document.createElement('button');
+      this.reloadButton.type = 'button';
+      this.reloadButton.textContent = t('reloadDocument');
+      this.reloadButton.hidden = true;
+      this.reloadButton.addEventListener('click', () => void this.reloadFromDisk());
+      this.searchControls = document.createElement('div');
+      this.searchControls.className = 'document-search-controls';
+      this.searchControls.hidden = true;
+      this.searchInput = document.createElement('input');
+      this.searchInput.type = 'search';
+      this.searchInput.setAttribute('aria-label', t('searchPlaceholder'));
+      this.searchInput.placeholder = t('searchPlaceholder');
+      this.searchInput.addEventListener('input', () => this.selectSearchMatch(0));
+      this.searchInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          this.selectSearchMatch(event.shiftKey ? -1 : 1);
+        } else if (event.key === 'Escape') {
+          this.closeSearch();
+        }
+      });
+      const previousMatch = document.createElement('button');
+      previousMatch.type = 'button';
+      previousMatch.textContent = '↑';
+      previousMatch.dataset.labelKey = 'previousMatch';
+      previousMatch.setAttribute('aria-label', t('previousMatch'));
+      previousMatch.addEventListener('click', () => this.selectSearchMatch(-1));
+      const nextMatch = document.createElement('button');
+      nextMatch.type = 'button';
+      nextMatch.textContent = '↓';
+      nextMatch.dataset.labelKey = 'nextMatch';
+      nextMatch.setAttribute('aria-label', t('nextMatch'));
+      nextMatch.addEventListener('click', () => this.selectSearchMatch(1));
+      const closeSearch = document.createElement('button');
+      closeSearch.type = 'button';
+      closeSearch.textContent = '×';
+      closeSearch.dataset.labelKey = 'closeSearch';
+      closeSearch.setAttribute('aria-label', t('closeSearch'));
+      closeSearch.addEventListener('click', this.closeSearch);
+      this.searchCount = document.createElement('span');
+      this.searchControls.append(this.searchInput, previousMatch, nextMatch, this.searchCount, closeSearch);
+      toolbar.append(...this.formatButtons, this.modeButton, findButton, saveButton, this.statusNode, this.reloadButton);
+      this.body = document.createElement('div');
+      this.body.className = 'document-body';
+      this.element.append(toolbar, this.searchControls, this.body);
+      window.addEventListener('tworkspace-locale-change', this.onLocaleChange);
+      this.api.onDidParametersChange((params) => {
+        scheduleSessionSave();
+        const nextPath = typeof params.relativePath === 'string' ? params.relativePath : undefined;
+        const nextEditable = params.mode === 'edit';
+        if (this.path !== nextPath) {
+          const sequence = ++this.navigationSequence;
+          void this.navigateTo(nextPath, nextEditable, sequence);
+        } else if (this.editable !== nextEditable) {
+          this.editable = nextEditable;
+          this.applyEditableMode();
+        }
+      });
+      void this.openDocument(
+        typeof parameters.params?.relativePath === 'string' ? parameters.params.relativePath : undefined,
+        parameters.params?.mode === 'edit',
+      );
     }
 
     dispose() {
-      this.documentInput?.removeEventListener('change', this.onDocumentSelected);
-      this.editor?.destroy();
-      this.pdfViewer?.dispose();
-      this.epubViewer?.dispose();
-      this.editor?.destroy();
+      this.disposed = true;
+      window.removeEventListener('tworkspace-locale-change', this.onLocaleChange);
+      void this.flushRecovery();
+      this.clearTimers();
+      this.destroyEditor();
+    }
+
+    private readonly toggleMode = () => {
+      if (!this.path || !this.api) return;
+      this.api.updateParameters({ ...this.api.getParameters(), mode: this.editable ? 'read' : 'edit' });
+    };
+
+    private readonly onLocaleChange = () => {
+      this.findButton && (this.findButton.textContent = t('findInDocument'));
+      this.saveButton && (this.saveButton.textContent = t('saveDocument'));
+      this.reloadButton && (this.reloadButton.textContent = t('reloadDocument'));
+      this.searchButton && (this.searchButton.title = t('findInDocument'));
+      if (this.searchInput) {
+        this.searchInput.placeholder = t('searchPlaceholder');
+        this.searchInput.setAttribute('aria-label', t('searchPlaceholder'));
+      }
+      for (const button of this.element.querySelectorAll<HTMLButtonElement>('[data-label-key]')) {
+        const label = button.dataset.labelKey as MessageKey | undefined;
+        if (label) button.setAttribute('aria-label', t(label));
+      }
+      this.updateModeLabel();
+      if (!this.path) this.setStatus(t('editorPlaceholder'));
+    };
+
+    private async navigateTo(path: string | undefined, editable: boolean, sequence: number) {
+      await this.flushRecovery();
+      if (this.dirty) await this.saveNow();
+      if (this.dirty) await this.flushRecovery();
+      if (this.dirty && !this.failedConflict) await this.saveNow();
+      if (this.disposed || sequence !== this.navigationSequence) return;
+      await this.openDocument(path, editable);
+    }
+
+    private destroyEditor() {
+      if (!this.editor) return;
+      this.editor.dom.removeEventListener('keydown', this.readOnlyKeydown, true);
+      for (const eventName of ['beforeinput', 'paste', 'drop']) {
+        this.editor.dom.removeEventListener(eventName, this.readOnlyInput, true);
+      }
+      this.editor.scrollDOM.removeEventListener('scroll', this.onScroll);
+      this.editor.destroy();
       this.editor = undefined;
     }
 
-    private createDocumentPicker() {
-      this.element.classList.add('document-panel--universal');
-      const toolbar = document.createElement('div');
-      toolbar.className = 'document-open-toolbar';
-      const input = document.createElement('input');
-      input.type = 'file';
-      input.accept = '.txt,.md,.markdown,.pdf,.epub,.fb2,text/plain,text/markdown,application/pdf,application/epub+zip,application/x-fictionbook+xml';
-      input.setAttribute('aria-label', 'Открыть документ любого поддерживаемого формата');
-      this.documentInput = input;
-      input.addEventListener('change', this.onDocumentSelected);
-      toolbar.append(input);
-      const body = document.createElement('div');
-      body.className = 'document-open-body';
-      body.textContent = 'Выберите TXT, Markdown, PDF, EPUB или FB2.';
-      this.documentBody = body;
-      this.element.append(toolbar, body);
-    }
-
-    private readonly onDocumentSelected = async () => {
-      const file = this.documentInput?.files?.[0];
-      const body = this.documentBody;
-      if (!file || !body) return;
-      const extension = file.name.split('.').pop()?.toLowerCase();
-      this.pdfViewer?.dispose();
-      this.epubViewer?.dispose();
-      this.pdfViewer = undefined;
-      this.epubViewer = undefined;
-      body.replaceChildren();
-      this.documentApi?.setTitle(file.name);
-
-      if (extension === 'pdf') {
-        this.pdfViewer = new PdfViewer();
-        body.append(this.pdfViewer.element);
-        await this.pdfViewer.open(file);
-      } else if (extension === 'epub') {
-        this.epubViewer = new EpubViewer();
-        body.append(this.epubViewer.element);
-        await this.epubViewer.open(file);
-      } else if (extension === 'txt' || extension === 'md' || extension === 'markdown') {
-        const text = await file.text();
-        if (extension === 'txt') {
-          const pre = document.createElement('pre');
-          pre.className = 'plain-text-document';
-          pre.textContent = text;
-          body.append(pre);
-        } else {
-          this.editor = new EditorView({ doc: text, extensions: [basicSetup, markdown()], parent: body });
-        }
-      } else if (extension === 'fb2') {
-        try {
-          const xml = new DOMParser().parseFromString(await file.text(), 'application/xml');
-          if (xml.querySelector('parsererror')) throw new Error('Некорректный XML');
-          const bookBody = xml.getElementsByTagNameNS('*', 'body')[0];
-          if (!bookBody) throw new Error('Не найдена основная часть книги');
-          const book = document.createElement('article');
-          book.className = 'fb2-book';
-          const renderNode = (node: Node, parent: HTMLElement) => {
-            if (node.nodeType === Node.TEXT_NODE) {
-              parent.append(document.createTextNode(node.textContent ?? ''));
-              return;
-            }
-            if (!(node instanceof Element)) return;
-            const tags: Record<string, string> = {
-              section: 'section', title: 'h2', subtitle: 'h3', p: 'p',
-              emphasis: 'em', strong: 'strong', sub: 'sub', sup: 'sup',
-              strikethrough: 'del', epigraph: 'blockquote', cite: 'blockquote',
-              poem: 'div', stanza: 'div', v: 'p', 'text-author': 'cite',
-            };
-            const localName = node.localName.toLowerCase();
-            if (localName === 'image' || localName === 'binary') return;
-            const child = document.createElement(tags[localName] ?? 'span');
-            if (localName === 'empty-line') child.className = 'fb2-empty-line';
-            for (const nested of Array.from(node.childNodes)) renderNode(nested, child);
-            parent.append(child);
-          };
-          for (const child of Array.from(bookBody.childNodes)) renderNode(child, book);
-          body.append(book);
-        } catch (error) {
-          body.textContent = `Не удалось открыть FB2: ${String(error)}`;
-        }
-      } else {
-        body.textContent = `Формат .${extension ?? 'неизвестен'} не поддерживается.`;
-      }
+    private readonly onScroll = () => {
+      if (this.scrollSaveTimer) clearTimeout(this.scrollSaveTimer);
+      this.scrollSaveTimer = setTimeout(() => this.saveViewState(), 300);
     };
-  }
 
-  function initializeDockview() {
-    const api = createDockview(dockHost, {
-      theme: themeLight,
-      createComponent: () => new DocumentPanel(),
-    });
-    const savedLayout = localStorage.getItem('tworkspace-stage0-dock-layout');
-    if (savedLayout) {
+    private saveViewState() {
+      if (!this.api || !this.editor) return;
+      const parameters = this.api.getParameters();
+      const selection = this.editor.state.selection.main;
+      this.api.updateParameters({
+        ...parameters,
+        scrollTop: this.editor.scrollDOM.scrollTop,
+        selectionAnchor: selection.anchor,
+        selectionHead: selection.head,
+      });
+      scheduleSessionSave();
+    }
+
+    private applyFormatting(prefix: string, suffix: string, block: boolean) {
+      const editor = this.editor;
+      if (!editor || !this.editable) return;
+      const { from, to } = editor.state.selection.main;
+      const selected = editor.state.sliceDoc(from, to);
+      const lineStart = block ? editor.state.doc.lineAt(from).from : from;
+      const before = block ? editor.state.sliceDoc(lineStart, from) : '';
+      const insertion = `${before}${prefix}${selected}${suffix}`;
+      editor.dispatch({
+        changes: { from: lineStart, to, insert: insertion },
+        selection: { anchor: lineStart + before.length + prefix.length, head: lineStart + before.length + prefix.length + selected.length },
+        scrollIntoView: true,
+      });
+      editor.focus();
+    }
+
+    private readonly openSearch = () => {
+      if (!this.editor || !this.searchInput || !this.searchControls) return;
+      this.searchControls.hidden = false;
+      this.searchInput.focus();
+      this.searchInput.select();
+    };
+
+    private readonly closeSearch = () => {
+      if (this.searchControls) this.searchControls.hidden = true;
+      this.editor?.focus();
+    };
+
+    private selectSearchMatch(direction: number) {
+      const editor = this.editor;
+      const query = this.searchInput?.value ?? '';
+      if (!editor || !this.searchCount) return;
+      if (!query) {
+        this.searchCount.textContent = '';
+        editor.dispatch({ selection: { anchor: editor.state.selection.main.head } });
+        return;
+      }
+      const text = editor.state.doc.toString();
+      const matches: number[] = [];
+      const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const matcher = new RegExp(escapedQuery, 'giu');
+      for (const match of text.matchAll(matcher)) matches.push(match.index ?? 0);
+      if (!matches.length) {
+        this.searchCount.textContent = '0';
+        editor.dispatch({ selection: { anchor: editor.state.selection.main.head } });
+        return;
+      }
+      const selection = editor.state.selection.main;
+      let index = matches.findIndex((position) => position === selection.from);
+      if (index < 0) {
+        index = matches.findIndex((position) => position > selection.from);
+        if (index < 0) index = 0;
+      } else {
+        index = (index + direction + matches.length) % matches.length;
+      }
+      const start = matches[index];
+      editor.dispatch({ selection: { anchor: start, head: start + query.length }, scrollIntoView: true });
+      editor.focus();
+      this.searchCount.textContent = `${index + 1} ${t('matchesOf')} ${matches.length}`;
+    }
+
+    private async openDocument(path: string | undefined, editable: boolean) {
+      this.clearTimers();
+      this.destroyEditor();
+      this.path = path;
+      this.editable = editable;
+      this.baseline = undefined;
+      this.dirty = false;
+      this.externalChange = false;
+      this.failedConflict = false;
+      this.lastRevision = 0;
+      if (this.reloadButton) this.reloadButton.hidden = true;
+      if (!this.body) return;
+      this.body.replaceChildren();
+      this.applyEditableMode();
+      if (!path) {
+        this.setStatus(t('editorPlaceholder'));
+        return;
+      }
       try {
-        api.fromJSON(JSON.parse(savedLayout));
-      } catch {
-        localStorage.removeItem('tworkspace-stage0-dock-layout');
+        const doc = await invoke<{ content: string; modified_unix_ms: number }>('read_project_document', {
+          projectPath: projectSummary!.path,
+          relativePath: path,
+        });
+        if (this.disposed || this.path !== path || !this.body) return;
+        this.baseline = doc.content;
+        this.lastRevision = doc.modified_unix_ms;
+        let initialContent = doc.content;
+        const drafts = await invoke<RecoveryDraft[]>('get_recovery_drafts', { projectPath: projectSummary!.path });
+        if (this.disposed || this.path !== path) return;
+        const draft = drafts.find((candidate) => candidate.relative_path === path);
+        if (draft) {
+          const restore = window.confirm(t('recoveryPrompt').replace('{path}', path));
+          if (restore) {
+            initialContent = draft.content;
+            this.dirty = initialContent !== this.baseline;
+            this.failedConflict = false;
+            this.setStatus(t('recoveryRestored'));
+            if (!this.dirty) await invoke('delete_recovery_draft', { projectPath: projectSummary!.path, relativePath: path });
+          } else {
+            await invoke('delete_recovery_draft', { projectPath: projectSummary!.path, relativePath: path });
+          }
+        }
+        const host = document.createElement('div');
+        host.className = 'editor-host';
+        this.body.replaceChildren(host);
+        this.editor = new EditorView({
+          doc: initialContent,
+          extensions: [
+            basicSetup,
+            ...(path.toLowerCase().endsWith('.txt') ? [] : [markdown()]),
+            EditorView.updateListener.of((update) => {
+              if (update.docChanged && this.editable) this.onDocumentChanged();
+              if (update.selectionSet) this.saveViewState();
+            }),
+            EditorView.domEventHandlers({
+              keydown: (event) => {
+                if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+                  event.preventDefault();
+                  this.openSearch();
+                  return true;
+                }
+                if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+                  event.preventDefault();
+                  void this.saveNow();
+                  return true;
+                }
+                return false;
+              },
+            }),
+          ],
+          parent: host,
+        });
+        this.editor.dom.addEventListener('keydown', this.readOnlyKeydown, true);
+        for (const eventName of ['beforeinput', 'paste', 'drop']) {
+          this.editor.dom.addEventListener(eventName, this.readOnlyInput, true);
+        }
+        this.editor.scrollDOM.addEventListener('scroll', this.onScroll, { passive: true });
+        const parameters = this.api?.getParameters() ?? {};
+        if (typeof parameters.scrollTop === 'number' && Number.isFinite(parameters.scrollTop)) this.editor.scrollDOM.scrollTop = Math.max(0, parameters.scrollTop);
+        if (typeof parameters.selectionAnchor === 'number' && typeof parameters.selectionHead === 'number') {
+          const length = this.editor.state.doc.length;
+          this.editor.dispatch({ selection: {
+            anchor: Math.max(0, Math.min(length, parameters.selectionAnchor)),
+            head: Math.max(0, Math.min(length, parameters.selectionHead)),
+          } });
+        }
+        this.applyEditableMode();
+        this.setStatus(this.dirty ? t('documentDirty') : t('documentSaved'));
+        this.revisionTimer = setInterval(() => void this.checkExternalRevision(path), 2500);
+        if (this.dirty) this.schedulePersistence();
+      } catch (error) {
+        if (this.path === path && this.body) this.setStatus(documentErrorText(error));
       }
     }
-    if (api.panels.length === 0) {
-      api.addPanel({ id: 'original', title: 'Открыть документ', component: 'document', params: { mode: 'read' } });
-      api.addPanel({ id: 'translation', title: 'Перевод.md', component: 'document', params: { mode: 'edit' }, position: { referencePanel: 'original', direction: 'right' } });
+
+    private applyEditableMode() {
+      if (this.editor) this.editor.contentDOM.contentEditable = String(this.editable);
+      this.updateModeLabel();
+      if (this.modeButton) this.modeButton.disabled = !this.path;
+      for (const button of this.formatButtons) button.disabled = !this.editable || !this.path;
+      if (this.saveButton) this.saveButton.disabled = !this.editable || !this.path;
+      if (this.findButton) this.findButton.disabled = !this.path;
+      if (this.reloadButton && !this.externalChange) this.reloadButton.hidden = true;
     }
-    api.onDidLayoutChange(() => localStorage.setItem('tworkspace-stage0-dock-layout', JSON.stringify(api.toJSON())));
-    return api;
+
+    private updateModeLabel() {
+      if (this.modeButton) this.modeButton.textContent = this.editable ? t('documentEditable') : t('documentReadOnly');
+    }
+
+    private onDocumentChanged() {
+      this.dirty = true;
+      this.setStatus(t('documentDirty'));
+      this.schedulePersistence();
+    }
+
+    private schedulePersistence() {
+      if (!this.editable || !this.path || !this.editor || this.failedConflict) return;
+      if (this.saveTimer) clearTimeout(this.saveTimer);
+      if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = setTimeout(() => void this.flushRecovery(), 350);
+      this.saveTimer = setTimeout(() => void this.saveNow(), 1100);
+    }
+
+    private flushRecovery(): Promise<void> {
+      if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = undefined;
+      if (!this.dirty || !this.path || !this.editor || !projectSummary) return Promise.resolve();
+      const sequence = ++this.recoverySequence;
+      const projectPath = projectSummary.path;
+      const relativePath = this.path;
+      const content = this.editor.state.doc.toString();
+      this.recoveryInFlight = this.recoveryInFlight.then(async () => {
+        if (sequence !== this.recoverySequence) return;
+        await invoke('set_recovery_draft', { projectPath, relativePath, content }).catch(() => undefined);
+      });
+      return this.recoveryInFlight;
+    }
+
+    private async saveNow() {
+      if (this.saveInFlight) {
+        await this.saveInFlight;
+        return;
+      }
+      this.saveInFlight = this.performSave();
+      try { await this.saveInFlight; }
+      finally { this.saveInFlight = undefined; }
+    }
+
+    private async performSave() {
+      if (this.saveTimer) clearTimeout(this.saveTimer);
+      this.saveTimer = undefined;
+      if (!this.dirty || !this.path || !this.editor || !projectSummary || this.failedConflict) return;
+      const editor = this.editor;
+      const path = this.path;
+      const projectPath = projectSummary.path;
+      const baseline = this.baseline;
+      const content = editor.state.doc.toString();
+      this.setStatus(t('documentSaving'));
+      try {
+        const saved = await invoke<{ content: string; modified_unix_ms: number }>('write_project_document', {
+          projectPath,
+          relativePath: path,
+          expectedContent: baseline,
+          content,
+        });
+        if (this.path !== path || this.editor !== editor) {
+          if (this.disposed && editor.state.doc.toString() === content) {
+            await this.recoveryInFlight;
+            await invoke('delete_recovery_draft', { projectPath, relativePath: path }).catch(() => undefined);
+          }
+          return;
+        }
+        this.baseline = saved.content;
+        this.lastRevision = saved.modified_unix_ms;
+        this.dirty = editor.state.doc.toString() !== content;
+        this.setStatus(this.dirty ? t('documentDirty') : t('documentSaved'));
+        if (this.dirty) this.schedulePersistence();
+        else {
+          if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+          await this.recoveryInFlight;
+          await invoke('delete_recovery_draft', { projectPath, relativePath: path });
+        }
+      } catch (error) {
+        this.failedConflict = String(error) === 'external_change_conflict';
+        if (this.failedConflict) this.flushRecovery();
+        this.setStatus(documentErrorText(error));
+      }
+    }
+
+    private async checkExternalRevision(path: string) {
+      if (this.disposed || this.path !== path || !projectSummary || !this.lastRevision) return;
+      try {
+        const revision = await invoke<number>('get_project_document_revision', {
+          projectPath: projectSummary.path,
+          relativePath: path,
+        });
+        if (revision === this.lastRevision || this.path !== path) return;
+        this.lastRevision = revision;
+        this.externalChange = true;
+        if (this.dirty) {
+          this.failedConflict = true;
+          void this.flushRecovery();
+          this.setStatus(t('documentConflict'));
+          if (this.reloadButton) this.reloadButton.hidden = false;
+        } else {
+          this.setStatus(t('fileModified'));
+          if (this.reloadButton) this.reloadButton.hidden = false;
+        }
+      } catch {
+        this.setStatus(t('documentUnavailable'));
+      }
+    }
+
+    private async reloadFromDisk() {
+      if (!this.path || !projectSummary) return;
+      if (this.dirty && !window.confirm(t('conflictDiscardPrompt'))) return;
+      if (this.dirty) {
+        await invoke('delete_recovery_draft', { projectPath: projectSummary.path, relativePath: this.path }).catch(() => undefined);
+      }
+      this.dirty = false;
+      await this.openDocument(this.path, this.editable);
+      if (this.reloadButton) this.reloadButton.hidden = true;
+    }
+
+    private setStatus(message: string) {
+      if (this.statusNode) this.statusNode.textContent = message;
+    }
+
+    private clearTimers() {
+      if (this.saveTimer) clearTimeout(this.saveTimer);
+      if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+      if (this.revisionTimer) clearInterval(this.revisionTimer);
+      this.saveTimer = undefined;
+      this.recoveryTimer = undefined;
+      this.revisionTimer = undefined;
+      if (this.scrollSaveTimer) clearTimeout(this.scrollSaveTimer);
+      this.scrollSaveTimer = undefined;
+    }
   }
 
-  function addDocumentPanel() {
+  function effectiveTheme() {
+    return themeMode === 'system'
+      ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+      : themeMode;
+  }
+
+  function dockviewTheme() {
+    return effectiveTheme() === 'dark' ? themeDark : themeLight;
+  }
+
+  function applyTheme() {
+    document.documentElement.dataset.theme = effectiveTheme();
+    dockviewApi?.updateOptions({ theme: dockviewTheme() });
+  }
+
+  async function persistSettings() {
+    const settings: GlobalSettings = { schema_version: 1, locale, theme: themeMode, recent_projects: recentProjects.slice(0, 10) };
+    try { await invoke('set_global_settings', { settings }); }
+    catch { localStorage.setItem('tworkspace-global-settings', JSON.stringify(settings)); }
+  }
+
+  async function loadSettings() {
+    try {
+      const settings = await invoke<GlobalSettings>('get_global_settings');
+      locale = settings.locale;
+      themeMode = settings.theme;
+      recentProjects = settings.recent_projects.map(String);
+    } catch {
+      try {
+        const settings = JSON.parse(localStorage.getItem('tworkspace-global-settings') ?? '{}') as Partial<GlobalSettings>;
+        if (settings.locale === 'ru' || settings.locale === 'en') locale = settings.locale;
+        if (settings.theme === 'system' || settings.theme === 'light' || settings.theme === 'dark') themeMode = settings.theme;
+        if (Array.isArray(settings.recent_projects)) recentProjects = settings.recent_projects.map(String).slice(0, 10);
+      } catch { /* Use defaults. */ }
+    }
+    applyTheme();
+  }
+
+  async function chooseLocale(value: string) {
+    if (value !== 'ru' && value !== 'en') return;
+    locale = value;
+    window.dispatchEvent(new Event('tworkspace-locale-change'));
+    await persistSettings();
+  }
+
+  async function chooseTheme(value: string) {
+    if (value !== 'system' && value !== 'light' && value !== 'dark') return;
+    themeMode = value;
+    applyTheme();
+    await persistSettings();
+  }
+
+  async function refreshProjectTree() {
+    if (!projectSummary) return;
+    try {
+      entries = await invoke<ProjectEntry[]>('list_project_documents', { projectPath: projectSummary.path });
+    } catch {
+      entries = [];
+    }
+  }
+
+  function addPanel(relativePath?: string, mode: 'read' | 'edit' = 'read') {
     if (!dockviewApi) return;
+    if (dockviewApi.panels.length >= 8) {
+      documentStatus = t('panelLimit');
+      return;
+    }
     const referencePanel = dockviewApi.activePanel?.id ?? 'original';
-    const id = `prototype-panel-${++panelSequence}`;
+    let id: string;
+    do { id = `document-panel-${++panelSequence}`; }
+    while (dockviewApi.panels.some((panel) => panel.id === id));
     dockviewApi.addPanel({
       id,
-      title: `Документ ${panelSequence - 1}`,
+      title: relativePath?.split('/').pop() ?? t('newDocumentTab'),
       component: 'document',
-      params: { mode: 'read' },
+      params: { relativePath, mode },
       position: { referencePanel, direction: 'right' },
+    });
+    dockviewApi.panels.forEach((panel) => { panel.api.group.locked = true; });
+  }
+
+  function openProjectEntry(entry: ProjectEntry) {
+    if (entry.directory) return;
+    if (!/\.(md|markdown|txt)$/i.test(entry.relative_path)) {
+      documentStatus = t('documentUnsupported');
+      return;
+    }
+    documentStatus = '';
+    const mode = entry.relative_path.startsWith('translations/') ? 'edit' : 'read';
+    const panel = dockviewApi?.activePanel;
+    if (!panel) addPanel(entry.relative_path, mode);
+    else {
+      panel.api.setTitle(entry.name);
+      panel.api.updateParameters({ relativePath: entry.relative_path, mode });
+    }
+  }
+
+  function createMarkdown() {
+    if (!projectSummary) return;
+    const name = window.prompt(t('documentCreateName'))?.trim();
+    if (!name) return;
+    if (/[\\/]/.test(name) || name === '.' || name === '..') {
+      documentStatus = t('documentInvalidName');
+      return;
+    }
+    const filename = name.toLowerCase().endsWith('.md') ? name : `${name}.md`;
+    const relativePath = `translations/${filename}`;
+    void invoke('write_project_document', {
+      projectPath: projectSummary.path,
+      relativePath,
+      expectedContent: null,
+      content: '',
+    }).then(async () => {
+      await refreshProjectTree();
+      addPanel(relativePath, 'edit');
+    }).catch((error) => {
+      documentStatus = documentErrorText(error);
     });
   }
 
-  async function checkIpc() {
-    ipcBusy = true;
-    try {
-      ipcMessage = await invoke<string>('prototype_ping', { message: 'Связь UI ↔ Rust работает' });
-    } catch (error) {
-      ipcMessage = `IPC недоступен в браузерном режиме: ${String(error)}`;
-    } finally {
-      ipcBusy = false;
-    }
+  function scheduleSessionSave() {
+    if (sessionSaveTimer) clearTimeout(sessionSaveTimer);
+    sessionSaveTimer = setTimeout(() => {
+      if (!projectSummary || !dockviewApi) return;
+      const session: WorkspaceSession = { schema_version: 1, layout: dockviewApi.toJSON() as unknown as Record<string, unknown> };
+      void invoke('set_workspace_session', { projectPath: projectSummary.path, session }).catch(() => {
+        documentStatus = t('sessionSaveError');
+      });
+    }, 350);
   }
 
-  async function startPrototypeTask() {
-    taskRunning = true;
-    taskMessage = 'Запускаем фоновую задачу…';
-    try {
-      await invoke('start_prototype_task', { taskId: 'prototype-demo' });
-    } catch (error) {
-      taskRunning = false;
-      taskMessage = `Не удалось запустить задачу: ${String(error)}`;
+  async function enterProject(summary: ProjectSummary) {
+    projectSummary = summary;
+    await loadSettings();
+    await refreshProjectTree();
+    const session = await invoke<WorkspaceSession>('get_workspace_session', { projectPath: summary.path }).catch(() => null);
+    await tick();
+    dockviewApi?.dispose();
+    dockviewApi = createDockview(dockHost!, { theme: dockviewTheme(), createComponent: () => new DocumentPanel() });
+    if (session?.layout) {
+      try { dockviewApi.fromJSON(session.layout); }
+      catch { dockviewApi.clear(); }
     }
+    if (dockviewApi.panels.length === 0) {
+      dockviewApi.addPanel({ id: 'original', title: t('treeOriginals'), component: 'document', params: { mode: 'read' } });
+      dockviewApi.addPanel({ id: 'translation', title: t('treeTranslations'), component: 'document', params: { mode: 'edit' }, position: { referencePanel: 'original', direction: 'right' } });
+    }
+    dockviewApi.panels.forEach((panel) => { panel.api.group.locked = true; });
+    dockviewApi.onDidLayoutChange(scheduleSessionSave);
+    scheduleSessionSave();
+    applyTheme();
+    if (treeRefreshTimer) clearInterval(treeRefreshTimer);
+    treeRefreshTimer = setInterval(() => void refreshProjectTree(), 5000);
   }
 
-  async function cancelPrototypeTask() {
+  async function createProject() {
+    if (projectBusy) return;
+    projectBusy = true;
+    projectError = '';
     try {
-      await invoke('cancel_prototype_task', { taskId: 'prototype-demo' });
-      taskMessage = 'Отмена запрошена…';
-    } catch (error) {
-      taskMessage = `Не удалось отменить задачу: ${String(error)}`;
-    }
+      const parentPath = await (await import('@tauri-apps/plugin-dialog')).open({ directory: true, multiple: false, title: t('projectParent') });
+      if (typeof parentPath !== 'string') return;
+      const summary = await invoke<ProjectSummary>('create_project', { parentPath, name: projectName });
+      await enterProject(summary);
+    } catch (error) { projectError = projectErrorText(error); }
+    finally { projectBusy = false; }
+  }
+
+  async function openProject(path?: string) {
+    if (projectBusy) return;
+    projectBusy = true;
+    projectError = '';
+    try {
+      const selectedPath = path ?? await (await import('@tauri-apps/plugin-dialog')).open({ directory: true, multiple: false, title: t('projectSelect') });
+      if (typeof selectedPath !== 'string') return;
+      const summary = await invoke<ProjectSummary>('open_project', { path: selectedPath });
+      await enterProject(summary);
+    } catch (error) { projectError = projectErrorText(error); }
+    finally { projectBusy = false; }
   }
 
   onMount(() => {
-    const dockview = initializeDockview();
-    dockviewApi = dockview;
-    let disposed = false;
-    let unlisten: UnlistenFn | undefined;
-    void listen<string>('prototype-task', ({ payload }) => {
-      const [taskId, status, progress] = payload.split('|');
-      if (taskId !== 'prototype-demo') return;
-      if (status === 'progress') taskMessage = `Фоновая задача: шаг ${progress} из 20`;
-      else {
-        taskRunning = false;
-        taskMessage = status === 'cancelled' ? 'Задача отменена без блокировки интерфейса' : 'Задача завершена';
-      }
-    }).then((stopListening) => {
-      if (disposed) stopListening();
-      else unlisten = stopListening;
-    }).catch(() => {
-      taskMessage = 'Фоновая задача доступна только в оболочке Tauri';
-    });
+    void loadSettings();
+    applyTheme();
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const onThemeChange = () => { if (themeMode === 'system') applyTheme(); };
+    media.addEventListener('change', onThemeChange);
     return () => {
-      disposed = true;
-      unlisten?.();
-      dockview.dispose();
+      media.removeEventListener('change', onThemeChange);
+      if (treeRefreshTimer) clearInterval(treeRefreshTimer);
+      if (sessionSaveTimer) clearTimeout(sessionSaveTimer);
+      dockviewApi?.dispose();
       dockviewApi = undefined;
     };
   });
 </script>
 
-<svelte:head>
-  <title>T Workspace — технический прототип</title>
-</svelte:head>
+<svelte:head><title>T Workspace</title></svelte:head>
 
 <div class="app-shell">
   <header class="topbar">
     <div class="brand-mark" aria-hidden="true">T</div>
-    <div class="brand-copy">
-      <strong>T Workspace</strong>
-      <span>Технический прототип · этап 0</span>
+    <div class="brand-copy"><strong>T Workspace</strong><span>{t('subtitle')}</span></div>
+    {#if projectSummary}<nav aria-label={t('menuProject')}><button class="menu-item menu-item--active">{t('menuProject')}</button><button class="menu-item" disabled>{t('menuEdit')}</button><button class="menu-item" disabled>{t('menuView')}</button></nav>{/if}
+    <div class="global-options">
+      <label><span>{t('language')}</span><select aria-label={t('language')} value={locale} onchange={(event) => void chooseLocale(event.currentTarget.value)}><option value="ru">Русский</option><option value="en">English</option></select></label>
+      <label><span>{t('theme')}</span><select aria-label={t('theme')} value={themeMode} onchange={(event) => void chooseTheme(event.currentTarget.value)}><option value="system">{t('themeSystem')}</option><option value="light">{t('themeLight')}</option><option value="dark">{t('themeDark')}</option></select></label>
     </div>
-    <nav aria-label="Основное меню">
-      <button class="menu-item menu-item--active">Проект</button>
-      <button class="menu-item" disabled>Правка</button>
-      <button class="menu-item" disabled>Вид</button>
-    </nav>
-    <div class="window-indicator">Tauri 2 · Svelte</div>
   </header>
 
-  <main class="workspace">
-    <aside class="project-rail" aria-label="Проект">
-      <div class="rail-heading"><span>ПРОЕКТ</span><button aria-label="Свернуть панель">‹</button></div>
-      <div class="tree-group"><span class="tree-caret">⌄</span><span>originals</span></div>
-      <button class="tree-file tree-file--selected"><span class="file-icon file-icon--book">▤</span>chapter01.epub</button>
-      <button class="tree-file"><span class="file-icon file-icon--book">▤</span>chapter02.pdf</button>
-      <div class="tree-group"><span class="tree-caret">⌄</span><span>translations</span></div>
-      <button class="tree-file"><span class="file-icon file-icon--markdown">M</span>chapter01.md</button>
-      <div class="tree-group tree-group--muted"><span class="tree-caret">›</span><span>exports</span></div>
-      <div class="rail-footer"><span class="status-dot"></span> Локальный прототип</div>
-    </aside>
-
-    <section class="work-area" aria-label="Документные панели">
-      <div class="work-toolbar">
-        <div><span class="toolbar-caption">РАБОЧЕЕ ПРОСТРАНСТВО</span><span class="toolbar-separator">/</span><span>2 панели</span></div>
-        <button class="toolbar-action" onclick={checkIpc} disabled={ipcBusy}>
-          {ipcBusy ? 'Проверка…' : 'Проверить IPC'}
-        </button>
-        <button class="toolbar-action" onclick={startPrototypeTask} disabled={taskRunning}>Запустить фоновую задачу</button>
-        <button class="toolbar-action" onclick={cancelPrototypeTask} disabled={!taskRunning}>Отменить</button>
-        <button class="toolbar-action" onclick={addDocumentPanel}>Новая вкладка документа</button>
-      </div>
-      <div class="dock-host" bind:this={dockHost}></div>
-      <footer class="statusbar">
-        <span class="saved-indicator"><span class="status-dot"></span> Состояние не сохраняется в файл</span>
-        <span class="ipc-status" aria-live="polite">{ipcMessage} · {taskMessage}</span>
-        <span>Этап 0</span>
-      </footer>
-    </section>
-  </main>
+  {#if !projectSummary}
+    <main class="project-start"><section class="project-card" aria-labelledby="project-start-title">
+      <h1 id="project-start-title">T Workspace</h1><p>{t('subtitle')}</p>
+      <label class="project-name-field"><span>{t('projectName')}</span><input bind:value={projectName} placeholder={t('projectNamePlaceholder')} maxlength="240" /></label>
+      <div class="project-actions"><button class="toolbar-action toolbar-action--primary" onclick={createProject} disabled={projectBusy || !projectName.trim()}>{projectBusy ? t('projectCreating') : t('projectCreate')}</button><button class="toolbar-action" onclick={() => void openProject()} disabled={projectBusy}>{projectBusy ? t('projectOpening') : t('projectOpen')}</button></div>
+      {#if projectError}<p class="project-error" role="alert">{projectError}</p>{/if}
+      <section class="recent-projects" aria-labelledby="recent-projects-title"><h2 id="recent-projects-title">{t('projectRecent')}</h2>{#if recentProjects.length}{#each recentProjects as path (path)}<button class="recent-project" onclick={() => void openProject(path)} disabled={projectBusy}>{path}</button>{/each}{:else}<p>{t('projectRecentEmpty')}</p>{/if}</section>
+    </section></main>
+  {:else}
+    <main class="workspace">
+      <aside class="project-rail" aria-label={projectSummary.manifest.name}>
+        <div class="rail-heading"><span>{projectSummary.manifest.name}</span><button class="icon-action" title={t('refreshTree')} onclick={() => void refreshProjectTree()}>↻</button></div>
+      <div class="file-tree" aria-label={t('projectFiles')}>
+          {#each ['originals', 'translations', 'exports'] as folder}
+            <button class="tree-group tree-group-button" aria-expanded={expandedFolders[folder]} onclick={() => expandedFolders = { ...expandedFolders, [folder]: !expandedFolders[folder] }}><span class="tree-caret">{expandedFolders[folder] ? '⌄' : '›'}</span>{folder === 'originals' ? t('treeOriginals') : folder === 'translations' ? t('treeTranslations') : t('treeExports')}</button>
+            {#if expandedFolders[folder]}
+              {#each entries.filter((entry) => entry.relative_path.startsWith(`${folder}/`)) as entry (entry.relative_path)}
+                {#if entry.directory}<div class="tree-subfolder" style={`padding-left:${10 + entry.relative_path.split('/').length * 12}px`}>› {entry.name}</div>{:else}<button class="tree-file" title={entry.relative_path} onclick={() => openProjectEntry(entry)} style={`padding-left:${10 + entry.relative_path.split('/').length * 12}px`}>▤ {entry.name}</button>{/if}
+              {/each}
+              {#if !entries.some((entry) => entry.relative_path.startsWith(`${folder}/`))}<div class="tree-empty">{t('treeEmpty')}</div>{/if}
+            {/if}
+          {/each}
+        </div>
+        <div class="rail-actions"><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button></div>
+        <div class="rail-footer"><span class="status-dot"></span> {t('localPrototype')}</div>
+      </aside>
+      <section class="work-area" aria-label={t('workspace')}>
+        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
+        <div class="dock-host" bind:this={dockHost}></div>
+        <footer class="statusbar"><span class="saved-indicator"><span class="status-dot"></span>{documentStatus || t('sessionAutosaved')}</span><span>{t('stage')}</span></footer>
+      </section>
+    </main>
+  {/if}
 </div>

@@ -4,11 +4,13 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
+use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tworkspace_core::documents::{
-    document_revision, list_project_entries, list_recovery_drafts, load_session, read_document,
-    remove_recovery_draft, save_recovery_draft, save_session, write_document, DocumentData,
-    DocumentError, ProjectEntry, RecoveryDraft, WorkspaceSession,
+    document_revision, import_project_document, list_project_entries, list_recovery_drafts,
+    load_session, read_document, read_project_binary_document, remove_recovery_draft,
+    save_project_export, save_recovery_draft, save_session, write_document, DocumentData,
+    DocumentError, ImportedDocument, ProjectEntry, RecoveryDraft, WorkspaceSession,
 };
 use tworkspace_core::project::{
     FileSystemProjectRepository, ProjectError, ProjectRepository, ProjectSummary,
@@ -74,6 +76,89 @@ fn read_project_document(
 ) -> Result<DocumentData, String> {
     read_document(std::path::Path::new(&project_path), &relative_path)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn read_project_binary(project_path: String, relative_path: String) -> Result<Response, String> {
+    read_project_binary_document(std::path::Path::new(&project_path), &relative_path)
+        .map(Response::new)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn import_project_file(
+    project_path: String,
+    source_path: String,
+    target_name: Option<String>,
+) -> Result<ImportedDocument, String> {
+    import_project_document(
+        std::path::Path::new(&project_path),
+        std::path::Path::new(&source_path),
+        target_name.as_deref(),
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn write_project_export(request: Request<'_>) -> Result<(), String> {
+    let project_path = request_header(&request, "x-tworkspace-project")?;
+    let relative_path = request_header(&request, "x-tworkspace-relative-path")?;
+    let overwrite = request_header(&request, "x-tworkspace-overwrite")?;
+    let overwrite = match overwrite.as_str() {
+        "true" => true,
+        "false" => false,
+        _ => return Err("invalid_export_options".to_string()),
+    };
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("binary_export_payload_required".to_string());
+    };
+    save_project_export(
+        std::path::Path::new(&project_path),
+        &relative_path,
+        bytes,
+        overwrite,
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn request_header(request: &Request<'_>, name: &str) -> Result<String, String> {
+    let value = request
+        .headers()
+        .get(name)
+        .ok_or_else(|| "invalid_export_options".to_string())?
+        .to_str()
+        .map_err(|_| "invalid_export_options".to_string())?;
+    percent_decode_header(value)
+}
+
+fn percent_decode_header(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = bytes.get(index + 1).and_then(|value| hex_digit(*value));
+            let low = bytes.get(index + 2).and_then(|value| hex_digit(*value));
+            let (Some(high), Some(low)) = (high, low) else {
+                return Err("invalid_export_options".to_string());
+            };
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| "invalid_export_options".to_string())
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[tauri::command]
@@ -229,6 +314,9 @@ pub fn run() {
             open_project,
             list_project_documents,
             read_project_document,
+            read_project_binary,
+            import_project_file,
+            write_project_export,
             get_project_document_revision,
             write_project_document,
             get_workspace_session,
@@ -247,7 +335,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{prototype_ping, run_prototype_work};
+    use super::{percent_decode_header, prototype_ping, run_prototype_work};
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
@@ -265,6 +353,15 @@ mod tests {
             prototype_ping("  ".to_string()),
             Err("Сообщение не должно быть пустым".to_string())
         );
+    }
+
+    #[test]
+    fn percent_decodes_export_metadata_as_utf8() {
+        assert_eq!(
+            percent_decode_header("exports%2F%D0%BA%D0%BD%D0%B8%D0%B3%D0%B0.pdf").unwrap(),
+            "exports/книга.pdf"
+        );
+        assert!(percent_decode_header("%GG").is_err());
     }
 
     #[test]

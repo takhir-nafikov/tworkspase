@@ -14,3 +14,11 @@ for (const assetDirectory of ['cmaps', 'standard_fonts']) {
     { recursive: true, force: true },
   );
 }
+
+if (outputDirectory === 'dist') {
+  await cp(
+    path.join(projectRoot, 'public', 'fonts'),
+    path.join(projectRoot, 'dist', 'fonts'),
+    { recursive: true, force: true },
+  );
+}

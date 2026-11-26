@@ -20,6 +20,10 @@ pub enum DocumentError {
     InvalidUtf8,
     Conflict,
     AlreadyExists,
+    ImportDestinationExists,
+    ExportDestinationExists,
+    InvalidArchive,
+    ArchiveLimitExceeded,
     ProjectLocked,
     InvalidSession,
     Io,
@@ -35,6 +39,10 @@ impl fmt::Display for DocumentError {
             Self::InvalidUtf8 => "invalid_utf8",
             Self::Conflict => "external_change_conflict",
             Self::AlreadyExists => "document_already_exists",
+            Self::ImportDestinationExists => "import_destination_exists",
+            Self::ExportDestinationExists => "export_destination_exists",
+            Self::InvalidArchive => "invalid_archive",
+            Self::ArchiveLimitExceeded => "archive_limit_exceeded",
             Self::ProjectLocked => "project_write_locked",
             Self::InvalidSession => "invalid_session",
             Self::Io => "document_io_error",
@@ -49,6 +57,13 @@ pub struct ProjectEntry {
     pub relative_path: String,
     pub name: String,
     pub directory: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportedDocument {
+    pub relative_path: String,
+    pub name: String,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -93,6 +108,151 @@ pub fn list_project_entries(project_path: &Path) -> Result<Vec<ProjectEntry>, Do
             .cmp(&b.relative_path.to_lowercase())
     });
     Ok(entries)
+}
+
+pub fn import_project_document(
+    project_path: &Path,
+    source_path: &Path,
+    target_name: Option<&str>,
+) -> Result<ImportedDocument, DocumentError> {
+    let root = project_root(project_path)?;
+    let source = fs::canonicalize(source_path).map_err(map_io)?;
+    if !fs::metadata(&source).map_err(map_io)?.is_file() {
+        return Err(DocumentError::InvalidPath);
+    }
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(DocumentError::InvalidPath)?;
+    let source_extension = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .ok_or(DocumentError::UnsupportedFormat)?
+        .to_ascii_lowercase();
+    if !matches!(
+        source_extension.as_str(),
+        "txt" | "md" | "markdown" | "pdf" | "epub"
+    ) {
+        return Err(DocumentError::UnsupportedFormat);
+    }
+    let name = target_name.unwrap_or(source_name);
+    validate_import_name(name, &source_extension)?;
+    let target_dir = fs::canonicalize(root.join("originals")).map_err(map_io)?;
+    if !target_dir.starts_with(&root) {
+        return Err(DocumentError::InvalidPath);
+    }
+    let destination = target_dir.join(name);
+    let relative_path = format!("originals/{name}");
+    let lock = project_write_lock(&root)?;
+    if destination.exists() {
+        return Err(DocumentError::ImportDestinationExists);
+    }
+
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = target_dir.join(format!(
+        ".tworkspace-import-{}-{sequence}.tmp",
+        std::process::id()
+    ));
+    let result = (|| {
+        let mut input = File::open(&source).map_err(map_io)?;
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(map_io)?;
+        io::copy(&mut input, &mut output).map_err(map_io)?;
+        output.sync_all().map_err(map_io)?;
+        drop(output);
+        if source_extension == "epub" {
+            match crate::archive::validate_epub(&temporary) {
+                Ok(()) => {}
+                Err(crate::archive::ArchiveError::Invalid) => {
+                    return Err(DocumentError::InvalidArchive)
+                }
+                Err(crate::archive::ArchiveError::LimitExceeded) => {
+                    return Err(DocumentError::ArchiveLimitExceeded)
+                }
+            }
+        }
+        if fs::symlink_metadata(&destination).is_ok() {
+            return Err(DocumentError::ImportDestinationExists);
+        }
+        promote_staged_file(&temporary, &destination).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists || destination.exists() {
+                DocumentError::ImportDestinationExists
+            } else {
+                DocumentError::Io
+            }
+        })?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result?;
+    drop(lock);
+    let size_bytes = fs::metadata(&destination).map_err(map_io)?.len();
+    Ok(ImportedDocument {
+        relative_path,
+        name: name.to_owned(),
+        size_bytes,
+    })
+}
+
+#[cfg(unix)]
+fn promote_staged_file(temporary: &Path, destination: &Path) -> io::Result<()> {
+    fs::hard_link(temporary, destination)?;
+    fs::remove_file(temporary)
+}
+
+#[cfg(not(unix))]
+fn promote_staged_file(temporary: &Path, destination: &Path) -> io::Result<()> {
+    fs::rename(temporary, destination)
+}
+
+pub fn read_project_binary_document(
+    project_path: &Path,
+    relative_path: &str,
+) -> Result<Vec<u8>, DocumentError> {
+    let root = project_root(project_path)?;
+    let path = resolve_binary_document_path(&root, relative_path)?;
+    fs::read(path).map_err(map_io)
+}
+
+pub fn save_project_export(
+    project_path: &Path,
+    relative_path: &str,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), DocumentError> {
+    let root = project_root(project_path)?;
+    let relative = validate_export_path(relative_path)?;
+    let directory = fs::canonicalize(root.join("exports")).map_err(map_io)?;
+    if !directory.starts_with(&root) {
+        return Err(DocumentError::InvalidPath);
+    }
+    let destination = directory.join(relative.file_name().ok_or(DocumentError::InvalidPath)?);
+    let lock = project_write_lock(&root)?;
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) if !metadata.file_type().is_file() => return Err(DocumentError::InvalidPath),
+        Ok(_) if !overwrite => return Err(DocumentError::ExportDestinationExists),
+        Ok(_) => {
+            let canonical = fs::canonicalize(&destination).map_err(map_io)?;
+            if !canonical.starts_with(&directory) {
+                return Err(DocumentError::InvalidPath);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(DocumentError::Io),
+    }
+    let result = if overwrite {
+        atomic_write(&destination, bytes)
+    } else {
+        write_new_atomic(&destination, bytes)
+    };
+    result?;
+    drop(lock);
+    Ok(())
 }
 
 pub fn read_document(
@@ -247,6 +407,17 @@ fn project_root(path: &Path) -> Result<PathBuf, DocumentError> {
 }
 
 fn validate_relative_document_path(path: &str) -> Result<PathBuf, DocumentError> {
+    validate_relative_path(path, false)
+}
+
+fn validate_session_document_path(path: &str) -> Result<PathBuf, DocumentError> {
+    validate_relative_path(path, true)
+}
+
+fn validate_relative_path(
+    path: &str,
+    allow_read_only_formats: bool,
+) -> Result<PathBuf, DocumentError> {
     if path.is_empty() || path.contains('\\') || path.starts_with('/') {
         return Err(DocumentError::InvalidPath);
     }
@@ -317,10 +488,182 @@ fn validate_relative_document_path(path: &str) -> Result<PathBuf, DocumentError>
         .and_then(|extension| extension.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "md" | "markdown" | "txt") {
+    let text_format = matches!(extension.as_str(), "md" | "markdown" | "txt");
+    let read_only_format = matches!(extension.as_str(), "pdf" | "epub");
+    if !text_format && !(allow_read_only_formats && read_only_format) {
         return Err(DocumentError::UnsupportedFormat);
     }
     Ok(parsed.to_path_buf())
+}
+
+fn validate_export_path(path: &str) -> Result<PathBuf, DocumentError> {
+    let mut segments = path.split('/');
+    if segments.next() != Some("exports") {
+        return Err(DocumentError::InvalidPath);
+    }
+    let name = segments.next().ok_or(DocumentError::InvalidPath)?;
+    if segments.next().is_some() {
+        return Err(DocumentError::InvalidPath);
+    }
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .ok_or(DocumentError::UnsupportedFormat)?
+        .to_ascii_lowercase();
+    if !matches!(
+        extension.as_str(),
+        "md" | "markdown" | "txt" | "pdf" | "epub"
+    ) {
+        return Err(DocumentError::UnsupportedFormat);
+    }
+    validate_import_name(name, &extension)?;
+    Ok(PathBuf::from("exports").join(name))
+}
+
+fn write_new_atomic(path: &Path, bytes: &[u8]) -> Result<(), DocumentError> {
+    let parent = path.parent().ok_or(DocumentError::InvalidPath)?;
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".tworkspace-export-{}-{sequence}.tmp",
+        std::process::id()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+            .map_err(map_io)?;
+        file.write_all(bytes).map_err(map_io)?;
+        file.sync_all().map_err(map_io)?;
+        drop(file);
+        promote_staged_file(&temporary, path).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists || path.exists() {
+                DocumentError::ExportDestinationExists
+            } else {
+                map_io(error)
+            }
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn validate_import_name(name: &str, expected_extension: &str) -> Result<(), DocumentError> {
+    if name.is_empty()
+        || name.chars().count() > 240
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\'
+                )
+        })
+    {
+        return Err(DocumentError::InvalidPath);
+    }
+    let parsed = Path::new(name);
+    let mut components = parsed.components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return Err(DocumentError::InvalidPath);
+    }
+    if parsed
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case(expected_extension))
+    {
+        return Err(DocumentError::InvalidPath);
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(DocumentError::InvalidPath);
+    }
+    Ok(())
+}
+
+fn resolve_binary_document_path(root: &Path, path: &str) -> Result<PathBuf, DocumentError> {
+    if path.is_empty() || path.contains('\\') || path.starts_with('/') {
+        return Err(DocumentError::InvalidPath);
+    }
+    let segments = path.split('/').collect::<Vec<_>>();
+    if segments.iter().any(|segment| {
+        segment.is_empty()
+            || segment.ends_with(['.', ' '])
+            || segment.chars().any(|character| {
+                character.is_control()
+                    || matches!(character, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+            })
+    }) {
+        return Err(DocumentError::InvalidPath);
+    }
+    let relative = Path::new(path);
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(DocumentError::InvalidPath);
+    }
+    if !segments
+        .first()
+        .is_some_and(|folder| matches!(*folder, "originals" | "translations" | "exports"))
+    {
+        return Err(DocumentError::InvalidPath);
+    }
+    let extension = relative
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(extension.as_str(), "pdf" | "epub") {
+        return Err(DocumentError::UnsupportedFormat);
+    }
+    let name = segments.last().copied().ok_or(DocumentError::InvalidPath)?;
+    validate_import_name(name, &extension)?;
+    let candidate = root.join(relative);
+    let parent =
+        fs::canonicalize(candidate.parent().ok_or(DocumentError::InvalidPath)?).map_err(map_io)?;
+    if !parent.starts_with(root) {
+        return Err(DocumentError::InvalidPath);
+    }
+    let metadata = fs::symlink_metadata(&candidate).map_err(map_io)?;
+    if !metadata.file_type().is_file() {
+        return Err(DocumentError::InvalidPath);
+    }
+    let canonical = fs::canonicalize(candidate).map_err(map_io)?;
+    if !canonical.starts_with(root) || !canonical.is_file() {
+        return Err(DocumentError::InvalidPath);
+    }
+    Ok(canonical)
 }
 
 fn resolve_document_path(
@@ -579,7 +922,7 @@ fn validate_session(session: &WorkspaceSession) -> Result<(), DocumentError> {
             .and_then(|params| params.get("relativePath"))
             .and_then(serde_json::Value::as_str)
         {
-            validate_relative_document_path(path)?;
+            validate_session_document_path(path)?;
         }
     }
     Ok(())
@@ -668,12 +1011,18 @@ mod tests {
             schema_version: SESSION_SCHEMA_VERSION,
             layout: serde_json::json!({
                 "panels": {
-                    "translation": {"params": {"relativePath": "translations/draft.md", "mode": "edit"}}
+                    "translation": {"params": {"relativePath": "translations/draft.md", "mode": "edit"}},
+                    "pdf": {"params": {"relativePath": "originals/source.pdf", "mode": "read"}},
+                    "epub": {"params": {"relativePath": "originals/book.epub", "mode": "read"}}
                 }
             }),
         };
         save_session(&project.0, &session).unwrap();
         assert_eq!(load_session(&project.0).unwrap(), session);
+        assert!(matches!(
+            write_document(&project.0, "exports/output.pdf", None, "editable"),
+            Err(DocumentError::UnsupportedFormat)
+        ));
     }
 
     #[test]
@@ -685,5 +1034,67 @@ mod tests {
             Err(DocumentError::ProjectLocked)
         ));
         drop(lock);
+    }
+
+    #[test]
+    fn imports_a_copy_and_never_overwrites_a_duplicate() {
+        let project = TestProject::new();
+        let source_path = project.0.parent().unwrap().join("source.md");
+        fs::write(&source_path, "original stays here").unwrap();
+        let imported = import_project_document(&project.0, &source_path, None).unwrap();
+        assert_eq!(imported.relative_path, "originals/source.md");
+        assert_eq!(
+            fs::read_to_string(&source_path).unwrap(),
+            "original stays here"
+        );
+        assert_eq!(
+            fs::read_to_string(project.0.join(&imported.relative_path)).unwrap(),
+            "original stays here"
+        );
+        assert!(matches!(
+            import_project_document(&project.0, &source_path, None),
+            Err(DocumentError::ImportDestinationExists)
+        ));
+        let renamed =
+            import_project_document(&project.0, &source_path, Some("renamed.md")).unwrap();
+        assert_eq!(renamed.relative_path, "originals/renamed.md");
+    }
+
+    #[test]
+    fn imported_pdf_bytes_are_read_only_project_scoped() {
+        let project = TestProject::new();
+        let source_path = project.0.parent().unwrap().join("sample.pdf");
+        fs::write(&source_path, b"pdf-bytes").unwrap();
+        let imported = import_project_document(&project.0, &source_path, None).unwrap();
+        assert_eq!(
+            read_project_binary_document(&project.0, &imported.relative_path).unwrap(),
+            b"pdf-bytes"
+        );
+        assert!(matches!(
+            read_project_binary_document(&project.0, "../sample.pdf"),
+            Err(DocumentError::InvalidPath)
+        ));
+    }
+
+    #[test]
+    fn saves_exports_atomically_and_requires_explicit_overwrite() {
+        let project = TestProject::new();
+        let relative = "exports/complete.epub";
+        save_project_export(&project.0, relative, b"first", false).unwrap();
+        assert_eq!(fs::read(project.0.join(relative)).unwrap(), b"first");
+        assert!(matches!(
+            save_project_export(&project.0, relative, b"second", false),
+            Err(DocumentError::ExportDestinationExists)
+        ));
+        save_project_export(&project.0, relative, b"second", true).unwrap();
+        assert_eq!(fs::read(project.0.join(relative)).unwrap(), b"second");
+        assert!(matches!(
+            save_project_export(&project.0, "translations/chapter.pdf", b"x", false),
+            Err(DocumentError::InvalidPath)
+        ));
+        assert!(matches!(
+            save_project_export(&project.0, "exports/book.exe", b"x", false),
+            Err(DocumentError::UnsupportedFormat)
+        ));
     }
 }

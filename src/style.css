@@ -167,6 +167,25 @@ button { font: inherit; }
 .tree-file:hover, .icon-action:hover { color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, transparent); }
 .rail-actions { padding: 8px 4px; }
 .rail-actions .toolbar-action { width: 100%; }
+.rail-actions { display: grid; gap: 6px; }
+.modal-backdrop { position: fixed; z-index: 1000; inset: 0; display: grid; place-items: center; padding: 24px; background: #10152188; }
+.export-dialog { position: relative; inset: auto; display: flex; width: min(620px, 100%); max-height: min(760px, 100%); flex-direction: column; gap: 12px; margin: 0; padding: 22px; overflow: hidden; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 18px 60px #0004; }
+.export-dialog h2, .export-dialog h3 { margin: 0; }
+.export-dialog h2 { font-size: 17px; }
+.export-dialog h3 { font-size: 12px; }
+.export-field { display: grid; gap: 5px; color: var(--muted); font-size: 11px; }
+.export-field input, .export-field select { min-width: 0; padding: 8px 9px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; font: inherit; }
+.export-options { display: grid; grid-template-columns: 1fr 150px; gap: 10px; }
+.export-chapter-list { min-height: 80px; margin: 0; padding: 4px 4px 4px 34px; overflow: auto; border: 1px solid var(--line); border-radius: 5px; }
+.export-chapter-list li { display: flex; min-height: 36px; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 6px; border-bottom: 1px solid var(--line); font-size: 11px; }
+.export-chapter-list li:last-child { border-bottom: 0; }
+.export-chapter-list label { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.export-chapter-list label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.export-chapter-list li > div { display: flex; gap: 4px; }
+.export-chapter-list button { width: 26px; height: 26px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 4px; }
+.export-chapter-list button:disabled { opacity: .45; }
+.export-empty { margin: 0; padding: 18px; color: var(--muted); text-align: center; font-size: 12px; }
+.export-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .icon-action { padding: 2px 6px; color: var(--muted); background: transparent; border: 0; border-radius: 4px; font-size: 17px; cursor: pointer; }
 .document-toolbar { display: flex; min-height: 36px; flex: 0 0 auto; align-items: center; gap: 5px; padding: 4px 8px; overflow-x: auto; color: var(--muted); background: var(--surface); border-bottom: 1px solid var(--line); font-size: 10px; }
 .document-toolbar button { padding: 4px 7px; color: var(--accent); background: var(--surface); border: 1px solid var(--line); border-radius: 4px; font: inherit; cursor: pointer; }

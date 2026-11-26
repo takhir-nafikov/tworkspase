@@ -1,10 +1,14 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { open as openNativeDialog } from '@tauri-apps/plugin-dialog';
   import { createDockview, themeDark, themeLight, type IContentRenderer, type GroupPanelPartInitParameters } from 'dockview';
   import { EditorView, basicSetup } from 'codemirror';
   import { markdown } from '@codemirror/lang-markdown';
   import { translate, type Locale, type MessageKey, type Translate } from './i18n';
+  import { PdfViewer } from './prototype/PdfViewer';
+  import { EpubViewer } from './prototype/EpubViewer';
+  import { buildExport, type ExportFormat } from './exporters';
 
   let dockHost = $state<HTMLDivElement>();
   let locale = $state<Locale>('ru');
@@ -14,6 +18,12 @@
   let projectName = $state('');
   let projectError = $state('');
   let projectBusy = $state(false);
+  let exportDialogOpen = $state(false);
+  let exportBusy = $state(false);
+  let exportTitle = $state('');
+  let exportFileName = $state('complete_book');
+  let exportFormat = $state<ExportFormat>('md');
+  let exportChapters = $state<Array<{ relative_path: string; name: string; selected: boolean }>>([]);
   let entries = $state<ProjectEntry[]>([]);
   let expandedFolders = $state<Record<string, boolean>>({ originals: true, translations: true, exports: true });
   let documentStatus = $state('');
@@ -34,6 +44,10 @@
     if (code === 'external_change_conflict') return t('documentConflict');
     if (code === 'document_not_found') return t('documentUnavailable');
     if (code === 'document_already_exists') return t('documentAlreadyExists');
+    if (code === 'import_destination_exists') return t('importDestinationExists');
+    if (code === 'export_destination_exists') return t('exportDestinationExists');
+    if (code === 'invalid_archive') return t('importInvalidArchive');
+    if (code === 'archive_limit_exceeded') return t('importArchiveLimit');
     if (code === 'unsupported_format') return t('documentUnsupported');
     return t('documentError');
   }
@@ -53,6 +67,8 @@
   class DocumentPanel implements IContentRenderer {
     readonly element = document.createElement('div');
     private editor?: EditorView;
+    private pdfViewer?: PdfViewer;
+    private epubViewer?: EpubViewer;
     private api?: GroupPanelPartInitParameters['api'];
     private path?: string;
     private baseline?: string;
@@ -81,6 +97,8 @@
     private recoverySequence = 0;
     private lastRevision = 0;
     private disposed = false;
+    private contentLoaded = false;
+    private loadingPath?: string;
     private readonly readOnlyKeydown = (event: Event) => {
       if (this.editable || !(event instanceof KeyboardEvent)) return;
       const key = event.key.toLowerCase();
@@ -188,12 +206,24 @@
         scheduleSessionSave();
         const nextPath = typeof params.relativePath === 'string' ? params.relativePath : undefined;
         const nextEditable = params.mode === 'edit';
-        if (this.path !== nextPath) {
+        const viewMissing = !!nextPath && this.body?.childElementCount === 0;
+        if (this.path !== nextPath || (nextPath && (!this.contentLoaded || viewMissing) && this.loadingPath !== nextPath)) {
           const sequence = ++this.navigationSequence;
           void this.navigateTo(nextPath, nextEditable, sequence);
         } else if (this.editable !== nextEditable) {
           this.editable = nextEditable;
           this.applyEditableMode();
+        }
+      });
+      this.api.onDidActiveChange(({ isActive }) => {
+        if (!isActive || this.disposed) return;
+        const params = this.api?.getParameters() ?? {};
+        const path = typeof params.relativePath === 'string' ? params.relativePath : undefined;
+        const mode = params.mode === 'edit';
+        const viewMissing = !!path && this.body?.childElementCount === 0;
+        if (this.path !== path || (path && (!this.contentLoaded || viewMissing) && this.loadingPath !== path)) {
+          const sequence = ++this.navigationSequence;
+          void this.openDocument(path, mode, sequence);
         }
       });
       void this.openDocument(
@@ -208,6 +238,7 @@
       void this.flushRecovery();
       this.clearTimers();
       this.destroyEditor();
+      this.disposeViewersLater();
     }
 
     private readonly toggleMode = () => {
@@ -229,6 +260,8 @@
         if (label) button.setAttribute('aria-label', t(label));
       }
       this.updateModeLabel();
+      this.pdfViewer?.updateLocale();
+      this.epubViewer?.updateLocale();
       if (!this.path) this.setStatus(t('editorPlaceholder'));
     };
 
@@ -250,6 +283,23 @@
       this.editor.scrollDOM.removeEventListener('scroll', this.onScroll);
       this.editor.destroy();
       this.editor = undefined;
+    }
+
+    private disposeViewersLater() {
+      const pdfViewer = this.pdfViewer;
+      const epubViewer = this.epubViewer;
+      this.pdfViewer = undefined;
+      this.epubViewer = undefined;
+      if (!pdfViewer && !epubViewer) return;
+      const cleanup = () => {
+        pdfViewer?.dispose();
+        epubViewer?.dispose();
+      };
+      const idleWindow = window as Window & {
+        requestIdleCallback?: (callback: () => void, options?: { timeout: number }) => number;
+      };
+      if (idleWindow.requestIdleCallback) idleWindow.requestIdleCallback(cleanup, { timeout: 1500 });
+      else window.setTimeout(cleanup, 0);
     }
 
     private readonly onScroll = () => {
@@ -331,10 +381,13 @@
       this.searchCount.textContent = `${index + 1} ${t('matchesOf')} ${matches.length}`;
     }
 
-    private async openDocument(path: string | undefined, editable: boolean) {
+    private async openDocument(path: string | undefined, editable: boolean, expectedSequence?: number) {
       this.clearTimers();
       this.destroyEditor();
+      this.disposeViewersLater();
       this.path = path;
+      this.contentLoaded = false;
+      this.loadingPath = path;
       this.editable = editable;
       this.baseline = undefined;
       this.dirty = false;
@@ -344,22 +397,50 @@
       if (this.reloadButton) this.reloadButton.hidden = true;
       if (!this.body) return;
       this.body.replaceChildren();
+      this.body.classList.remove('document-open-body');
       this.applyEditableMode();
       if (!path) {
         this.setStatus(t('editorPlaceholder'));
+        this.contentLoaded = true;
+        this.loadingPath = undefined;
         return;
       }
       try {
+        const extension = path.split('.').pop()?.toLowerCase();
+        if (extension === 'pdf' || extension === 'epub') {
+          const bytes = await invoke<ArrayBuffer>('read_project_binary', {
+            projectPath: projectSummary!.path,
+            relativePath: path,
+          });
+          if (this.disposed || this.path !== path || !this.body || (expectedSequence !== undefined && expectedSequence !== this.navigationSequence)) return;
+          const file = new File([bytes], path.split('/').pop() ?? path, {
+            type: extension === 'pdf' ? 'application/pdf' : 'application/epub+zip',
+          });
+          this.body.classList.add('document-open-body');
+          if (extension === 'pdf') {
+            this.pdfViewer = new PdfViewer(t);
+            this.body.replaceChildren(this.pdfViewer.element);
+            await this.pdfViewer.open(file);
+          } else {
+            this.epubViewer = new EpubViewer(t);
+            this.body.replaceChildren(this.epubViewer.element);
+            await this.epubViewer.open(file);
+          }
+          if (this.path === path) this.setStatus(t('documentReadOnly'));
+          this.contentLoaded = true;
+          this.loadingPath = undefined;
+          return;
+        }
         const doc = await invoke<{ content: string; modified_unix_ms: number }>('read_project_document', {
           projectPath: projectSummary!.path,
           relativePath: path,
         });
-        if (this.disposed || this.path !== path || !this.body) return;
+        if (this.disposed || this.path !== path || !this.body || (expectedSequence !== undefined && expectedSequence !== this.navigationSequence)) return;
         this.baseline = doc.content;
         this.lastRevision = doc.modified_unix_ms;
         let initialContent = doc.content;
         const drafts = await invoke<RecoveryDraft[]>('get_recovery_drafts', { projectPath: projectSummary!.path });
-        if (this.disposed || this.path !== path) return;
+        if (this.disposed || this.path !== path || (expectedSequence !== undefined && expectedSequence !== this.navigationSequence)) return;
         const draft = drafts.find((candidate) => candidate.relative_path === path);
         if (draft) {
           const restore = window.confirm(t('recoveryPrompt').replace('{path}', path));
@@ -418,20 +499,25 @@
           } });
         }
         this.applyEditableMode();
+        this.contentLoaded = true;
+        this.loadingPath = undefined;
         this.setStatus(this.dirty ? t('documentDirty') : t('documentSaved'));
         this.revisionTimer = setInterval(() => void this.checkExternalRevision(path), 2500);
         if (this.dirty) this.schedulePersistence();
       } catch (error) {
+        if (this.loadingPath === path) this.loadingPath = undefined;
         if (this.path === path && this.body) this.setStatus(documentErrorText(error));
       }
     }
 
     private applyEditableMode() {
+      const supported = !!this.path && /\.(md|markdown|txt)$/i.test(this.path);
+      if (!supported) this.editable = false;
       if (this.editor) this.editor.contentDOM.contentEditable = String(this.editable);
       this.updateModeLabel();
-      if (this.modeButton) this.modeButton.disabled = !this.path;
-      for (const button of this.formatButtons) button.disabled = !this.editable || !this.path;
-      if (this.saveButton) this.saveButton.disabled = !this.editable || !this.path;
+      if (this.modeButton) this.modeButton.disabled = !supported;
+      for (const button of this.formatButtons) button.disabled = !this.editable || !supported;
+      if (this.saveButton) this.saveButton.disabled = !this.editable || !supported;
       if (this.findButton) this.findButton.disabled = !this.path;
       if (this.reloadButton && !this.externalChange) this.reloadButton.hidden = true;
     }
@@ -638,33 +724,153 @@
       documentStatus = t('panelLimit');
       return;
     }
-    const referencePanel = dockviewApi.activePanel?.id ?? 'original';
+    const referencePanel = dockviewApi.activePanel?.id ?? dockviewApi.panels[0]?.id;
     let id: string;
     do { id = `document-panel-${++panelSequence}`; }
     while (dockviewApi.panels.some((panel) => panel.id === id));
-    dockviewApi.addPanel({
+    const panelOptions = {
       id,
       title: relativePath?.split('/').pop() ?? t('newDocumentTab'),
       component: 'document',
       params: { relativePath, mode },
-      position: { referencePanel, direction: 'right' },
-    });
+    };
+    if (referencePanel) dockviewApi.addPanel({ ...panelOptions, position: { referencePanel, direction: 'right' } });
+    else dockviewApi.addPanel(panelOptions);
     dockviewApi.panels.forEach((panel) => { panel.api.group.locked = true; });
   }
 
   function openProjectEntry(entry: ProjectEntry) {
     if (entry.directory) return;
-    if (!/\.(md|markdown|txt)$/i.test(entry.relative_path)) {
+    if (!/\.(md|markdown|txt|pdf|epub)$/i.test(entry.relative_path)) {
       documentStatus = t('documentUnsupported');
       return;
     }
     documentStatus = '';
     const mode = entry.relative_path.startsWith('translations/') ? 'edit' : 'read';
-    const panel = dockviewApi?.activePanel;
-    if (!panel) addPanel(entry.relative_path, mode);
-    else {
-      panel.api.setTitle(entry.name);
-      panel.api.updateParameters({ relativePath: entry.relative_path, mode });
+    const category = entry.relative_path.startsWith('translations/')
+      ? 'translations'
+      : entry.relative_path.startsWith('originals/') ? 'originals' : undefined;
+    const preferredId = category === 'translations' ? 'translation' : category === 'originals' ? 'original' : undefined;
+    const panels = dockviewApi?.panels ?? [];
+    const preferredPanel = preferredId ? panels.find((panel) => panel.id === preferredId) : undefined;
+    const matchingPanel = category
+      ? panels.find((panel) => String(panel.api.getParameters().relativePath ?? '').startsWith(`${category}/`))
+      : undefined;
+    let panel = preferredPanel ?? matchingPanel ?? dockviewApi?.activePanel;
+    const activePath = String(panel?.api.getParameters().relativePath ?? '');
+    const activeCategory = activePath.startsWith('translations/') ? 'translations'
+      : activePath.startsWith('originals/') ? 'originals' : undefined;
+    if (category && activeCategory && activeCategory !== category && !preferredPanel && !matchingPanel) {
+      addPanel(entry.relative_path, mode);
+      return;
+    }
+    if (!panel) {
+      addPanel(entry.relative_path, mode);
+      return;
+    }
+    panel.api.setTitle(entry.name);
+    panel.api.updateParameters({ relativePath: entry.relative_path, mode });
+    panel.api.setActive();
+  }
+
+  async function importDocuments() {
+    if (!projectSummary) return;
+    const selected = await openNativeDialog({
+      multiple: true,
+      filters: [{ name: t('supportedFormats'), extensions: ['txt', 'md', 'markdown', 'pdf', 'epub'] }],
+      title: t('importDocuments'),
+    });
+    const sources = selected ? (Array.isArray(selected) ? selected : [selected]) : [];
+    for (const sourcePath of sources) {
+      let targetName: string | null = null;
+      while (true) {
+        try {
+          const imported = await invoke<{ relative_path: string }>('import_project_file', {
+            projectPath: projectSummary.path,
+            sourcePath,
+            targetName,
+          });
+          await refreshProjectTree();
+          documentStatus = t('importComplete');
+          openProjectEntry({ relative_path: imported.relative_path, name: imported.relative_path.split('/').pop()!, directory: false });
+          break;
+        } catch (error) {
+          if (String(error) !== 'import_destination_exists') {
+            documentStatus = documentErrorText(error);
+            break;
+          }
+          const currentName = sourcePath.split(/[\\/]/).pop() ?? '';
+          const suggested = window.prompt(t('importDuplicatePrompt'), currentName);
+          if (!suggested?.trim()) break;
+          targetName = suggested.trim();
+        }
+      }
+    }
+  }
+
+  function openExportDialog() {
+    const chapters = entries.filter((entry) => !entry.directory
+      && entry.relative_path.startsWith('translations/')
+      && /\.(md|markdown|txt)$/i.test(entry.relative_path));
+    exportChapters = chapters.map((chapter) => ({ ...chapter, selected: true }));
+    exportTitle = projectSummary?.manifest.name ?? '';
+    exportFileName = 'complete_book';
+    exportFormat = 'md';
+    exportDialogOpen = true;
+    void tick().then(() => document.getElementById('export-title-input')?.focus());
+  }
+
+  function moveExportChapter(index: number, direction: -1 | 1) {
+    const target = index + direction;
+    if (target < 0 || target >= exportChapters.length) return;
+    const updated = [...exportChapters];
+    [updated[index], updated[target]] = [updated[target], updated[index]];
+    exportChapters = updated;
+  }
+
+  async function exportSelectedChapters() {
+    if (!projectSummary || exportBusy) return;
+    const selected = exportChapters.filter((chapter) => chapter.selected);
+    const title = exportTitle.trim();
+    const baseName = exportFileName.trim().replace(/\.(md|markdown|txt|pdf|epub)$/i, '');
+    if (!selected.length) { documentStatus = t('exportChooseChapters'); return; }
+    if (!title) { documentStatus = t('exportTitleRequired'); return; }
+    if (!baseName || /[\\/:*?"<>|]/.test(baseName) || baseName.endsWith('.') || baseName.endsWith(' ')) {
+      documentStatus = t('exportInvalidName');
+      return;
+    }
+    exportBusy = true;
+    try {
+      const chapters = await Promise.all(selected.map(async (chapter) => {
+        const document = await invoke<{ content: string }>('read_project_document', {
+          projectPath: projectSummary!.path,
+          relativePath: chapter.relative_path,
+        });
+        return { title: chapter.name.replace(/\.(md|markdown|txt)$/i, ''), content: document.content };
+      }));
+      const bytes = await buildExport(title, chapters, exportFormat);
+      const relativePath = `exports/${baseName}.${exportFormat}`;
+      const write = (overwrite: boolean) => invoke<void>('write_project_export', bytes, {
+        headers: {
+          'x-tworkspace-project': encodeURIComponent(projectSummary!.path),
+          'x-tworkspace-relative-path': encodeURIComponent(relativePath),
+          'x-tworkspace-overwrite': String(overwrite),
+        },
+      });
+      try {
+        await write(false);
+      } catch (error) {
+        if (String(error) !== 'export_destination_exists') throw error;
+        if (!window.confirm(t('exportOverwritePrompt').replace('{name}', relativePath))) return;
+        await write(true);
+      }
+      await refreshProjectTree();
+      documentStatus = t('exportComplete');
+      exportDialogOpen = false;
+    } catch (error) {
+      documentStatus = String(error) === 'export_destination_exists' ? t('exportDestinationExists') : t('exportFailed');
+    } finally {
+      exportBusy = false;
     }
   }
 
@@ -731,7 +937,7 @@
     projectBusy = true;
     projectError = '';
     try {
-      const parentPath = await (await import('@tauri-apps/plugin-dialog')).open({ directory: true, multiple: false, title: t('projectParent') });
+      const parentPath = await openNativeDialog({ directory: true, multiple: false, title: t('projectParent') });
       if (typeof parentPath !== 'string') return;
       const summary = await invoke<ProjectSummary>('create_project', { parentPath, name: projectName });
       await enterProject(summary);
@@ -744,7 +950,7 @@
     projectBusy = true;
     projectError = '';
     try {
-      const selectedPath = path ?? await (await import('@tauri-apps/plugin-dialog')).open({ directory: true, multiple: false, title: t('projectSelect') });
+      const selectedPath = path ?? await openNativeDialog({ directory: true, multiple: false, title: t('projectSelect') });
       if (typeof selectedPath !== 'string') return;
       const summary = await invoke<ProjectSummary>('open_project', { path: selectedPath });
       await enterProject(summary);
@@ -804,7 +1010,7 @@
             {/if}
           {/each}
         </div>
-        <div class="rail-actions"><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button></div>
+        <div class="rail-actions"><button class="toolbar-action" onclick={importDocuments}>{t('importDocuments')}</button><button class="toolbar-action" onclick={openExportDialog}>{t('assembleExport')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button></div>
         <div class="rail-footer"><span class="status-dot"></span> {t('localPrototype')}</div>
       </aside>
       <section class="work-area" aria-label={t('workspace')}>
@@ -813,5 +1019,29 @@
         <footer class="statusbar"><span class="saved-indicator"><span class="status-dot"></span>{documentStatus || t('sessionAutosaved')}</span><span>{t('stage')}</span></footer>
       </section>
     </main>
+  {/if}
+  {#if exportDialogOpen}
+    <div class="modal-backdrop">
+      <dialog open class="export-dialog" aria-labelledby="export-dialog-title" onkeydown={(event) => { if (event.key === 'Escape' && !exportBusy) exportDialogOpen = false; }}>
+        <h2 id="export-dialog-title">{t('assembleExport')}</h2>
+        <label class="export-field"><span>{t('exportTitle')}</span><input id="export-title-input" bind:value={exportTitle} maxlength="240" /></label>
+        <div class="export-options">
+          <label class="export-field"><span>{t('exportFileName')}</span><input bind:value={exportFileName} maxlength="220" /></label>
+          <label class="export-field"><span>{t('exportFormat')}</span><select bind:value={exportFormat}><option value="md">Markdown</option><option value="txt">TXT</option><option value="pdf">PDF</option><option value="epub">EPUB</option></select></label>
+        </div>
+        <h3>{t('exportChapters')}</h3>
+        {#if exportChapters.length}
+          <ol class="export-chapter-list">
+            {#each exportChapters as chapter, index (chapter.relative_path)}
+              <li>
+                <label><input type="checkbox" bind:checked={chapter.selected} /><span>{chapter.name}</span></label>
+                <div><button type="button" aria-label={t('moveChapterUp')} onclick={() => moveExportChapter(index, -1)} disabled={index === 0}>↑</button><button type="button" aria-label={t('moveChapterDown')} onclick={() => moveExportChapter(index, 1)} disabled={index === exportChapters.length - 1}>↓</button></div>
+              </li>
+            {/each}
+          </ol>
+        {:else}<p class="export-empty">{t('exportNoChapters')}</p>{/if}
+        <div class="export-dialog-actions"><button class="toolbar-action" onclick={() => exportDialogOpen = false} disabled={exportBusy}>{t('cancel')}</button><button class="toolbar-action toolbar-action--primary" onclick={() => void exportSelectedChapters()} disabled={exportBusy || !exportChapters.length}>{exportBusy ? t('exportInProgress') : t('export')}</button></div>
+      </dialog>
+    </div>
   {/if}
 </div>

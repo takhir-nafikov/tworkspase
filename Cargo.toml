@@ -1,3 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["src-tauri", "crates/tworkspace-core"]
+
+[workspace.dependencies]
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+csv = "1.4"
+rust-stemmers = "=1.2.0"

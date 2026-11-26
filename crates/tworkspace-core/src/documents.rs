@@ -512,7 +512,7 @@ fn validate_export_path(path: &str) -> Result<PathBuf, DocumentError> {
         .to_ascii_lowercase();
     if !matches!(
         extension.as_str(),
-        "md" | "markdown" | "txt" | "pdf" | "epub"
+        "md" | "markdown" | "txt" | "pdf" | "epub" | "csv" | "json"
     ) {
         return Err(DocumentError::UnsupportedFormat);
     }

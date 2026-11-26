@@ -4,6 +4,8 @@
   import { open as openNativeDialog } from '@tauri-apps/plugin-dialog';
   import { createDockview, themeDark, themeLight, type IContentRenderer, type GroupPanelPartInitParameters } from 'dockview';
   import { EditorView, basicSetup } from 'codemirror';
+  import { StateEffect } from '@codemirror/state';
+  import { Decoration, ViewPlugin, type DecorationSet } from '@codemirror/view';
   import { markdown } from '@codemirror/lang-markdown';
   import { translate, type Locale, type MessageKey, type Translate } from './i18n';
   import { PdfViewer } from './prototype/PdfViewer';
@@ -24,6 +26,35 @@
   let exportFileName = $state('complete_book');
   let exportFormat = $state<ExportFormat>('md');
   let exportChapters = $state<Array<{ relative_path: string; name: string; selected: boolean }>>([]);
+  let dictionaryOpen = $state(false);
+  let dictionaryBusy = $state(false);
+  let dictionaryEntries = $state<DictionaryEntry[]>([]);
+  let globalDictionaryEntries = $state<GlobalDictionaryEntry[]>([]);
+  let dictionaryQuery = $state('');
+  let dictionarySourceFilter = $state('');
+  let dictionaryTargetFilter = $state('');
+  let dictionaryTagFilter = $state('');
+  let dictionaryDraft = $state<DictionaryEntry>(emptyDictionaryEntry());
+  let dictionaryDraftProjectPath = $state('');
+  let dictionaryScope = $state<'project' | 'all'>('project');
+  let dictionaryAvailableTags = $state<string[]>(['name']);
+  let dictionaryHighlightTags = $state<string[]>(['name']);
+  let dictionaryError = $state('');
+  let dictionaryNotice = $state('');
+  let dictionaryImportIssues = $state<Array<{ row: number; code: string; message: string; existing_entry_id: number | null }>>([]);
+  let selectedText = $state('');
+  let selectedDocumentPath = $state('');
+  let dictionaryHighlightEntries: DictionaryEntry[] = [];
+  let dictionarySourceLanguages = $derived([...new Set(dictionaryHighlightEntries.map((entry) => entry.source_language))].sort());
+  let dictionaryTargetLanguages = $derived([...new Set(dictionaryHighlightEntries.map((entry) => entry.target_language))].sort());
+  let dictionaryHighlightRevision = 0;
+  let cachedHighlightRevision = -1;
+  let cachedHighlightMatcher: RegExp | undefined;
+  let cachedHighlightTranslations = new Map<string, string>();
+  let cachedHighlightMaxLength = 0;
+  const dictionaryHighlightEffect = StateEffect.define<number>();
+  const dictionaryMatchesEffect = StateEffect.define<DictionaryTextMatch[]>();
+  const dictionaryEditors = new Set<EditorView>();
   let entries = $state<ProjectEntry[]>([]);
   let expandedFolders = $state<Record<string, boolean>>({ originals: true, translations: true, exports: true });
   let documentStatus = $state('');
@@ -37,6 +68,82 @@
   type ProjectEntry = { relative_path: string; name: string; directory: boolean };
   type RecoveryDraft = { relative_path: string; content: string; saved_unix_ms: number };
   type WorkspaceSession = { schema_version: number; layout: Record<string, unknown> | null };
+  type DictionaryEntry = { id: number | null; expression: string; translation: string; additional_values: string[]; source_language: string; target_language: string; context: string; source_document: string; source_chapter: string; note: string; tags: string[]; created_unix_ms: number; modified_unix_ms: number };
+  type DictionaryImportReport = { imported: number; duplicates: number; issues: Array<{ row: number; code: string; message: string; existing_entry_id: number | null }> };
+  type GlobalDictionaryEntry = { project_path: string; project_name: string; entry: DictionaryEntry };
+  type DictionaryTextMatch = { start: number; end: number; translation: string };
+  let dictionaryRows = $derived(dictionaryScope === 'all' ? globalDictionaryEntries : dictionaryEntries.map((entry) => ({ project_path: projectSummary?.path ?? '', project_name: projectSummary?.manifest.name ?? '', entry })));
+  function emptyDictionaryEntry(expression = ''): DictionaryEntry { return { id: null, expression, translation: '', additional_values: [], source_language: 'en', target_language: 'ru', context: '', source_document: '', source_chapter: '', note: '', tags: ['name'], created_unix_ms: 0, modified_unix_ms: 0 }; }
+  const dictionaryHighlightPlugin = ViewPlugin.fromClass(class {
+    decorations: DecorationSet = Decoration.none;
+    morphologyMatches: DictionaryTextMatch[] = [];
+    private morphologyTimer?: ReturnType<typeof setTimeout>;
+    private morphologyRequest = 0;
+    private destroyed = false;
+    update(update: import('@codemirror/view').ViewUpdate) {
+      for (const transaction of update.transactions) {
+        for (const effect of transaction.effects) if (effect.is(dictionaryMatchesEffect)) this.morphologyMatches = effect.value;
+      }
+      const changed = update.docChanged || update.viewportChanged || update.transactions.some((transaction) => transaction.effects.some((effect) => effect.is(dictionaryHighlightEffect) || effect.is(dictionaryMatchesEffect)));
+      if (changed) {
+        this.rebuild(update.view);
+        if (update.docChanged || update.viewportChanged || update.transactions.some((transaction) => transaction.effects.some((effect) => effect.is(dictionaryHighlightEffect)))) this.scheduleMorphology(update.view);
+      }
+    }
+    constructor(view: EditorView) { this.rebuild(view); this.scheduleMorphology(view); }
+    destroy() { this.destroyed = true; this.morphologyRequest++; if (this.morphologyTimer) clearTimeout(this.morphologyTimer); }
+    private scheduleMorphology(view: EditorView) {
+      if (this.morphologyTimer) clearTimeout(this.morphologyTimer);
+      const request = ++this.morphologyRequest;
+      const projectPath = projectSummary?.path;
+      if (!projectPath) return;
+      this.morphologyTimer = setTimeout(async () => {
+        const ranges = view.visibleRanges.slice(0, 64).map(({ from, to }) => ({ start: from, text: view.state.doc.sliceString(from, to) }));
+        if (ranges.reduce((size, range) => size + range.text.length, 0) > 120_000) return;
+        try {
+          const matches = await invoke<DictionaryTextMatch[]>('find_dictionary_text_matches', { projectPath, ranges });
+          if (!this.destroyed && request === this.morphologyRequest) view.dispatch({ effects: dictionaryMatchesEffect.of(matches) });
+        } catch { /* Exact-match highlighting remains available when morphology fails. */ }
+      }, 180);
+    }
+    private rebuild(view: EditorView) {
+      if (cachedHighlightRevision !== dictionaryHighlightRevision) {
+        const entries = dictionaryHighlightEntries.filter((entry) => entry.tags.some((tag) => dictionaryHighlightTags.includes(tag)) && entry.expression.trim());
+        const unique = [...new Map(entries.map((entry) => [entry.expression.toLocaleLowerCase(), entry])).values()];
+        const sorted = unique.sort((a, b) => b.expression.length - a.expression.length);
+        const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        cachedHighlightMatcher = sorted.length ? new RegExp(`(^|[^\\p{L}\\p{M}\\p{N}_])(${sorted.map((entry) => escape(entry.expression.trim())).join('|')})(?=$|[^\\p{L}\\p{M}\\p{N}_])`, 'giu') : undefined;
+        cachedHighlightTranslations = new Map(unique.map((entry) => [entry.expression.toLocaleLowerCase(), entry.translation]));
+        cachedHighlightMaxLength = Math.max(0, ...unique.map((entry) => entry.expression.length));
+        cachedHighlightRevision = dictionaryHighlightRevision;
+      }
+      const matcher = cachedHighlightMatcher;
+      if (!matcher) { this.decorations = Decoration.none; return; }
+      const ranges: Array<{ from: number; to: number; value: ReturnType<typeof Decoration.mark> }> = [];
+      for (const visible of view.visibleRanges) {
+        const scanFrom = Math.max(0, visible.from - cachedHighlightMaxLength - 1);
+        const scanTo = Math.min(view.state.doc.length, visible.to + cachedHighlightMaxLength + 1);
+        const text = view.state.doc.sliceString(scanFrom, scanTo);
+        matcher.lastIndex = 0;
+        for (const match of text.matchAll(matcher)) {
+          if (match.index === undefined) continue;
+          const from = scanFrom + match.index + match[1].length;
+          const to = from + match[2].length;
+          if (from < visible.from || from >= visible.to) continue;
+          const translation = cachedHighlightTranslations.get(match[2].toLocaleLowerCase()) ?? '';
+          ranges.push({ from, to, value: Decoration.mark({ class: 'dictionary-term-highlight', attributes: translation ? { title: translation } : {} }) });
+        }
+      }
+      const byRange = new Map<string, ReturnType<typeof Decoration.mark>>();
+      for (const { from, to, value } of ranges) byRange.set(`${from}:${to}`, value);
+      for (const match of this.morphologyMatches) {
+        if (match.start < 0 || match.end > view.state.doc.length || match.start >= match.end) continue;
+        const key = `${match.start}:${match.end}`;
+        if (!byRange.has(key)) byRange.set(key, Decoration.mark({ class: 'dictionary-term-highlight', attributes: match.translation ? { title: match.translation } : {} }));
+      }
+      this.decorations = Decoration.set([...byRange].map(([key, value]) => { const [from, to] = key.split(':').map(Number); return value.range(from, to); }), true);
+    }
+  }, { decorations: (value) => value.decorations });
   const t: Translate = (key: MessageKey) => translate(locale, key);
 
   function documentErrorText(error: unknown) {
@@ -282,6 +389,7 @@
       }
       this.editor.scrollDOM.removeEventListener('scroll', this.onScroll);
       this.editor.destroy();
+      dictionaryEditors.delete(this.editor);
       this.editor = undefined;
     }
 
@@ -461,10 +569,16 @@
           doc: initialContent,
           extensions: [
             basicSetup,
+            dictionaryHighlightPlugin,
             ...(path.toLowerCase().endsWith('.txt') ? [] : [markdown()]),
             EditorView.updateListener.of((update) => {
               if (update.docChanged && this.editable) this.onDocumentChanged();
-              if (update.selectionSet) this.saveViewState();
+              if (update.selectionSet) {
+                this.saveViewState();
+                const { from, to } = update.state.selection.main;
+                selectedText = from < to ? update.state.doc.sliceString(from, to) : '';
+                selectedDocumentPath = this.path ?? '';
+              }
             }),
             EditorView.domEventHandlers({
               keydown: (event) => {
@@ -485,6 +599,7 @@
           parent: host,
         });
         this.editor.dom.addEventListener('keydown', this.readOnlyKeydown, true);
+        dictionaryEditors.add(this.editor);
         for (const eventName of ['beforeinput', 'paste', 'drop']) {
           this.editor.dom.addEventListener(eventName, this.readOnlyInput, true);
         }
@@ -718,6 +833,124 @@
     }
   }
 
+  async function refreshDictionary() {
+    if (!projectSummary) return;
+    if (dictionaryScope === 'all') {
+      globalDictionaryEntries = await invoke<GlobalDictionaryEntry[]>('search_all_project_dictionaries', { query: dictionaryQuery, sourceLanguage: dictionarySourceFilter || null, targetLanguage: dictionaryTargetFilter || null, tag: dictionaryTagFilter || null });
+      await refreshDictionaryHighlights();
+      return;
+    }
+    dictionaryEntries = await invoke<DictionaryEntry[]>('list_dictionary_entries', { projectPath: projectSummary.path, query: dictionaryQuery, sourceLanguage: dictionarySourceFilter || null, targetLanguage: dictionaryTargetFilter || null, tag: dictionaryTagFilter || null });
+    await refreshDictionaryHighlights();
+  }
+
+  async function refreshDictionaryHighlights() {
+    if (!projectSummary) return;
+    const projectPath = projectSummary.path;
+    const [allEntries, allTags, enabledTags] = await Promise.all([
+      invoke<DictionaryEntry[]>('list_dictionary_entries', { projectPath, query: '', sourceLanguage: null, targetLanguage: null, tag: null }),
+      invoke<string[]>('list_dictionary_tags', { projectPath }),
+      invoke<string[]>('get_dictionary_highlight_tags', { projectPath }),
+    ]);
+    dictionaryHighlightEntries = allEntries;
+    dictionaryAvailableTags = [...new Set(['name', ...allTags])];
+    dictionaryHighlightTags = enabledTags;
+    dictionaryHighlightRevision++;
+    for (const editor of dictionaryEditors) editor.dispatch({ effects: dictionaryHighlightEffect.of(dictionaryHighlightRevision) });
+  }
+
+  async function toggleDictionaryHighlightTag(tag: string, enabled: boolean) {
+    if (!projectSummary) return;
+    const tags = enabled ? [...new Set([...dictionaryHighlightTags, tag])] : dictionaryHighlightTags.filter((item) => item !== tag);
+    try {
+      dictionaryHighlightTags = await invoke<string[]>('set_dictionary_highlight_tags', { projectPath: projectSummary.path, tags });
+      dictionaryHighlightRevision++;
+      for (const editor of dictionaryEditors) editor.dispatch({ effects: dictionaryHighlightEffect.of(dictionaryHighlightRevision) });
+    } catch { dictionaryError = t('dictionaryError'); }
+  }
+
+  async function openDictionary(expression = '') {
+    dictionaryDraft = emptyDictionaryEntry(expression);
+    if (expression && selectedDocumentPath) {
+      dictionaryDraft.source_document = selectedDocumentPath;
+      dictionaryDraft.source_chapter = selectedDocumentPath.split('/').pop() ?? '';
+    }
+    dictionaryDraftProjectPath = projectSummary?.path ?? '';
+    dictionaryError = '';
+    dictionaryNotice = '';
+    dictionaryImportIssues = [];
+    dictionaryOpen = true;
+    try { await refreshDictionary(); } catch { dictionaryError = t('dictionaryError'); }
+  }
+
+  async function saveDictionaryEntry() {
+    if (!projectSummary || dictionaryBusy) return;
+    dictionaryBusy = true; dictionaryError = '';
+    const entry = { ...dictionaryDraft, additional_values: dictionaryDraft.additional_values.map((x) => x.trim()).filter(Boolean), tags: dictionaryDraft.tags.map((x) => x.trim()).filter(Boolean) };
+    try {
+      const targetProjectPath = dictionaryDraftProjectPath || projectSummary.path;
+      if (entry.id === null) await invoke('add_dictionary_entry', { projectPath: targetProjectPath, entry });
+      else await invoke('update_dictionary_entry', { projectPath: targetProjectPath, entry });
+      dictionaryDraft = emptyDictionaryEntry();
+      dictionaryDraftProjectPath = projectSummary.path;
+      await refreshDictionary();
+    } catch (error) {
+      const duplicate = String(error).match(/^duplicate:(\d+)$/);
+      if (duplicate && projectSummary) {
+        const existing = await invoke<DictionaryEntry[]>('list_dictionary_entries', { projectPath: projectSummary.path, query: '', sourceLanguage: null, targetLanguage: null, tag: null });
+        const found = existing.find((item) => item.id === Number(duplicate[1]));
+        if (found) { dictionaryDraft = { ...found }; dictionaryDraftProjectPath = projectSummary.path; dictionaryNotice = t('dictionaryAugmentPrompt'); }
+        dictionaryError = t('dictionaryDuplicate');
+      } else dictionaryError = t('dictionaryError');
+    } finally { dictionaryBusy = false; }
+  }
+
+  async function importDictionary() {
+    if (!projectSummary || dictionaryBusy) return;
+    const source = await openNativeDialog({ multiple: false, filters: [{ name: t('dictionaryFiles'), extensions: ['csv', 'json'] }], title: t('dictionaryImport') });
+    if (!source || Array.isArray(source)) return;
+    const format = source.toLowerCase().endsWith('.csv') ? 'csv' : 'json';
+    dictionaryBusy = true; dictionaryError = '';
+    try {
+      const report = await invoke<DictionaryImportReport>('import_dictionary_file', { projectPath: projectSummary.path, sourcePath: source, format });
+      dictionaryImportIssues = report.issues;
+      dictionaryNotice = t('dictionaryImportSummary').replace('{count}', String(report.imported)).replace('{duplicates}', String(report.duplicates)).replace('{errors}', String(report.issues.length));
+      await refreshDictionary();
+    } catch { dictionaryError = t('dictionaryImportError'); }
+    finally { dictionaryBusy = false; }
+  }
+
+  async function exportDictionary(format: 'csv' | 'json') {
+    if (!projectSummary || dictionaryBusy) return;
+    const relativePath = `exports/dictionary.${format}`;
+    dictionaryBusy = true; dictionaryError = '';
+    try {
+      await invoke('save_dictionary_export', { projectPath: projectSummary.path, relativePath, format, overwrite: false });
+      await refreshProjectTree();
+      dictionaryNotice = t('dictionaryExported');
+    } catch (error) {
+      if (String(error) === 'export_destination_exists' && window.confirm(t('dictionaryOverwritePrompt'))) {
+        try { await invoke('save_dictionary_export', { projectPath: projectSummary.path, relativePath, format, overwrite: true }); await refreshProjectTree(); dictionaryNotice = t('dictionaryExported'); }
+        catch { dictionaryError = t('dictionaryError'); }
+      } else dictionaryError = t('dictionaryError');
+    } finally { dictionaryBusy = false; }
+  }
+
+  async function removeDictionaryEntry(row: GlobalDictionaryEntry) {
+    if (row.entry.id === null || !window.confirm(t('dictionaryDeletePrompt'))) return;
+    try { await invoke('delete_dictionary_entry', { projectPath: row.project_path, id: row.entry.id }); await refreshDictionary(); }
+    catch { dictionaryError = t('dictionaryError'); }
+  }
+
+  function editDictionaryEntry(row: GlobalDictionaryEntry) { dictionaryDraft = { ...row.entry }; dictionaryDraftProjectPath = row.project_path; }
+  async function augmentDictionaryEntry(id: number) {
+    if (!projectSummary) return;
+    const existing = await invoke<DictionaryEntry[]>('list_dictionary_entries', { projectPath: projectSummary.path, query: '', sourceLanguage: null, targetLanguage: null, tag: null });
+    const found = existing.find((entry) => entry.id === id);
+    if (found) { dictionaryDraft = { ...found }; dictionaryDraftProjectPath = projectSummary.path; dictionaryNotice = t('dictionaryAugmentPrompt'); }
+  }
+  function clearDictionaryForm() { dictionaryDraft = emptyDictionaryEntry(); dictionaryDraftProjectPath = projectSummary?.path ?? ''; }
+
   function addPanel(relativePath?: string, mode: 'read' | 'edit' = 'read') {
     if (!dockviewApi) return;
     if (dockviewApi.panels.length >= 8) {
@@ -912,6 +1145,7 @@
     projectSummary = summary;
     await loadSettings();
     await refreshProjectTree();
+    await refreshDictionaryHighlights().catch(() => { dictionaryHighlightEntries = []; });
     const session = await invoke<WorkspaceSession>('get_workspace_session', { projectPath: summary.path }).catch(() => null);
     await tick();
     dockviewApi?.dispose();
@@ -1010,15 +1244,46 @@
             {/if}
           {/each}
         </div>
-        <div class="rail-actions"><button class="toolbar-action" onclick={importDocuments}>{t('importDocuments')}</button><button class="toolbar-action" onclick={openExportDialog}>{t('assembleExport')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button></div>
+        <div class="rail-actions"><button class="toolbar-action" onclick={() => void openDictionary()}>{t('dictionaryTitle')}</button><button class="toolbar-action" onclick={importDocuments}>{t('importDocuments')}</button><button class="toolbar-action" onclick={openExportDialog}>{t('assembleExport')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button></div>
         <div class="rail-footer"><span class="status-dot"></span> {t('localPrototype')}</div>
       </aside>
       <section class="work-area" aria-label={t('workspace')}>
-        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
+        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={() => void openDictionary(selectedText)}>{t('dictionaryAddSelection')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
         <div class="dock-host" bind:this={dockHost}></div>
         <footer class="statusbar"><span class="saved-indicator"><span class="status-dot"></span>{documentStatus || t('sessionAutosaved')}</span><span>{t('stage')}</span></footer>
       </section>
     </main>
+  {/if}
+  {#if dictionaryOpen}
+    <div class="modal-backdrop">
+      <dialog open class="dictionary-dialog" aria-labelledby="dictionary-title">
+        <div class="dictionary-heading"><h2 id="dictionary-title">{t('dictionaryTitle')}</h2><button class="toolbar-action" onclick={() => dictionaryOpen = false}>{t('cancel')}</button></div>
+        <div class="dictionary-toolbar"><input type="search" bind:value={dictionaryQuery} oninput={() => void refreshDictionary()} placeholder={t('dictionarySearch')} aria-label={t('dictionarySearch')} /><select aria-label={t('dictionaryScope')} bind:value={dictionaryScope} onchange={() => void refreshDictionary()}><option value="project">{t('dictionaryCurrentProject')}</option><option value="all">{t('dictionaryAllProjects')}</option></select><select aria-label={t('dictionarySourceLanguage')} bind:value={dictionarySourceFilter} onchange={() => void refreshDictionary()}><option value="">{t('dictionaryAnySourceLanguage')}</option>{#each dictionarySourceLanguages as language}<option value={language}>{language}</option>{/each}</select><select aria-label={t('dictionaryTargetLanguage')} bind:value={dictionaryTargetFilter} onchange={() => void refreshDictionary()}><option value="">{t('dictionaryAnyTargetLanguage')}</option>{#each dictionaryTargetLanguages as language}<option value={language}>{language}</option>{/each}</select><select aria-label={t('dictionaryTags')} bind:value={dictionaryTagFilter} onchange={() => void refreshDictionary()}><option value="">{t('dictionaryAnyTag')}</option>{#each dictionaryAvailableTags as tag}<option value={tag}>{tag}</option>{/each}</select><button class="toolbar-action" onclick={() => void importDictionary()} disabled={dictionaryBusy || dictionaryScope === 'all'}>{t('dictionaryImport')}</button><button class="toolbar-action" onclick={() => void exportDictionary('csv')} disabled={dictionaryBusy || dictionaryScope === 'all'}>{t('dictionaryExportCsv')}</button><button class="toolbar-action" onclick={() => void exportDictionary('json')} disabled={dictionaryBusy || dictionaryScope === 'all'}>{t('dictionaryExportJson')}</button></div>
+        <fieldset class="dictionary-highlight-settings"><legend>{t('dictionaryHighlightTags')}</legend>{#each dictionaryAvailableTags as tag (tag)}<label><input type="checkbox" checked={dictionaryHighlightTags.includes(tag)} onchange={(event) => void toggleDictionaryHighlightTag(tag, event.currentTarget.checked)} />{tag}</label>{/each}</fieldset>
+        {#if dictionaryNotice}<p class="dictionary-notice" role="status">{dictionaryNotice}</p>{/if}
+        {#if dictionaryImportIssues.length}<ul class="dictionary-import-issues" aria-label={t('dictionaryImportReport')}>{#each dictionaryImportIssues.slice(0, 20) as issue}<li>{t('dictionaryIssueRow').replace('{row}', String(issue.row))}: {issue.code === 'duplicate' ? t('dictionaryIssueDuplicate') : t('dictionaryIssueInvalid')}{#if issue.existing_entry_id !== null}<button class="dictionary-issue-action" onclick={() => void augmentDictionaryEntry(issue.existing_entry_id!)}>{t('dictionaryAugment')}</button>{/if}</li>{/each}{#if dictionaryImportIssues.length > 20}<li>{t('dictionaryIssueMore').replace('{count}', String(dictionaryImportIssues.length - 20))}</li>{/if}</ul>{/if}
+        {#if dictionaryError}<p class="project-error" role="alert">{dictionaryError}</p>{/if}
+        <div class="dictionary-layout">
+          <form class="dictionary-form" onsubmit={(event) => { event.preventDefault(); void saveDictionaryEntry(); }}>
+            <label><span>{t('dictionaryExpression')}</span><input bind:value={dictionaryDraft.expression} required /></label>
+            <label><span>{t('dictionaryTranslation')}</span><input bind:value={dictionaryDraft.translation} required /></label>
+            <div class="dictionary-languages"><label><span>{t('dictionarySourceLanguage')}</span><input bind:value={dictionaryDraft.source_language} required /></label><label><span>{t('dictionaryTargetLanguage')}</span><input bind:value={dictionaryDraft.target_language} required /></label></div>
+            <label><span>{t('dictionaryAdditional')}</span><input value={dictionaryDraft.additional_values.join('; ')} oninput={(event) => dictionaryDraft.additional_values = event.currentTarget.value.split(';')} /></label>
+            <label><span>{t('dictionaryTags')}</span><input value={dictionaryDraft.tags.join(', ')} oninput={(event) => dictionaryDraft.tags = event.currentTarget.value.split(',')} /></label>
+            <label><span>{t('dictionaryContext')}</span><textarea bind:value={dictionaryDraft.context} rows="2"></textarea></label>
+            <label><span>{t('dictionarySourceDocument')}</span><input bind:value={dictionaryDraft.source_document} /></label>
+            <label><span>{t('dictionarySourceChapter')}</span><input bind:value={dictionaryDraft.source_chapter} /></label>
+            <label><span>{t('dictionaryNote')}</span><textarea bind:value={dictionaryDraft.note} rows="2"></textarea></label>
+            <div class="dictionary-form-actions"><button class="toolbar-action toolbar-action--primary" disabled={dictionaryBusy || !dictionaryDraft.expression.trim() || !dictionaryDraft.translation.trim()}>{dictionaryDraft.id === null ? t('dictionaryAdd') : t('dictionarySave')}</button><button type="button" class="toolbar-action" onclick={clearDictionaryForm}>{t('dictionaryClear')}</button></div>
+          </form>
+          <div class="dictionary-list" aria-label={t('dictionaryTitle')}>
+            {#each dictionaryRows as row (`${row.project_path}:${row.entry.id}`)}
+              <article class="dictionary-row"><div><strong>{row.entry.expression}</strong><span>{row.entry.translation}</span><small>{row.entry.tags.join(', ')} · {row.project_name}</small></div><button class="icon-action" title={t('dictionaryEdit')} onclick={() => editDictionaryEntry(row)}>{t('dictionaryEdit')}</button><button class="icon-action" title={t('dictionaryDelete')} onclick={() => void removeDictionaryEntry(row)}>{t('dictionaryDelete')}</button></article>
+            {:else}<p class="tree-empty">{t('dictionaryEmpty')}</p>{/each}
+          </div>
+        </div>
+      </dialog>
+    </div>
   {/if}
   {#if exportDialogOpen}
     <div class="modal-backdrop">

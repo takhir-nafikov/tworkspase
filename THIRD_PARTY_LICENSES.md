@@ -12,3 +12,18 @@ This is a targeted notice for the Stage 3 export additions, not a complete audit
 `pdf-lib`'s installed dependencies include `@pdf-lib/standard-fonts` 1.0.0 (MIT), `@pdf-lib/upng` 1.0.1 (MIT), and `pako` 1.0.11 (MIT and Zlib). `@pdf-lib/fontkit` uses `pako` 1.0.11. JSZip's installed dependencies include `lie` 3.3.0 (MIT), `pako` 1.0.11 (MIT and Zlib), `readable-stream` 2.3.8 (MIT), and `setimmediate` 1.0.5 (MIT). Versions are locked in `package-lock.json`.
 
 The npm audit for the current install reported zero known vulnerabilities. This does not constitute a license or artifact audit. Before distribution, regenerate notices from the full locked dependency graph and inspect the packaged application.
+
+## Stage 4 additions
+
+| Component | Version | License | Use |
+| --- | --- | --- | --- |
+| `rusqlite` | 0.43.0 | MIT | Rust SQLite API; default features disabled, only `bundled` enabled |
+| `libsqlite3-sys` | 0.40.0 | MIT | Native SQLite binding used by `rusqlite` |
+| SQLite amalgamation | bundled by `libsqlite3-sys` | Public domain | SQLite engine compiled into the Rust application |
+| `csv` | 1.4.0 | MIT or Unlicense | CSV import/export |
+| `csv-core` | 0.1.13 | MIT or Unlicense | CSV parser dependency |
+| `rust-stemmers` | 1.2.0 | MIT and BSD-3-Clause | Snowball stemming for English and Russian |
+| `@codemirror/state` | 6.7.6 | MIT | State effects for dictionary highlight refresh |
+| `@codemirror/view` | 6.43.15 | MIT | Viewport-aware CodeMirror decorations |
+
+Versions are pinned in `Cargo.lock` and `package-lock.json`. `rusqlite` uses `default-features = false` and `bundled`; SQLCipher, OpenSSL, rusqlite cache and SQLite WASM features are not enabled. This section records the direct and relevant bundled components for Stage 4 only; it is not a complete audit of the dependency graph or final installer.

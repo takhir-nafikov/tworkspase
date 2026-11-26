@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -6,6 +7,10 @@ use std::sync::{
 use std::time::Duration;
 use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tworkspace_core::dictionary::{
+    self, DictionaryEntry, DictionaryImportReport, DictionaryTextMatch, DictionaryTextRange,
+    GlobalDictionaryEntry,
+};
 use tworkspace_core::documents::{
     document_revision, import_project_document, list_project_entries, list_recovery_drafts,
     load_session, read_document, read_project_binary_document, remove_recovery_draft,
@@ -221,6 +226,150 @@ fn delete_recovery_draft(project_path: String, relative_path: String) -> Result<
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+fn list_dictionary_entries(
+    project_path: String,
+    query: String,
+    source_language: Option<String>,
+    target_language: Option<String>,
+    tag: Option<String>,
+) -> Result<Vec<DictionaryEntry>, String> {
+    dictionary::list(
+        std::path::Path::new(&project_path),
+        &query,
+        source_language.as_deref(),
+        target_language.as_deref(),
+        tag.as_deref(),
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn search_all_project_dictionaries(
+    app: AppHandle,
+    query: String,
+    source_language: Option<String>,
+    target_language: Option<String>,
+    tag: Option<String>,
+) -> Result<Vec<GlobalDictionaryEntry>, String> {
+    let settings = load_global_settings(&config_dir(&app)?).map_err(|error| error.to_string())?;
+    Ok(dictionary::search_projects(
+        &settings.recent_projects,
+        &query,
+        source_language.as_deref(),
+        target_language.as_deref(),
+        tag.as_deref(),
+    ))
+}
+
+#[tauri::command]
+fn add_dictionary_entry(
+    project_path: String,
+    entry: DictionaryEntry,
+) -> Result<DictionaryEntry, String> {
+    dictionary::add(std::path::Path::new(&project_path), &entry).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn update_dictionary_entry(
+    project_path: String,
+    entry: DictionaryEntry,
+) -> Result<DictionaryEntry, String> {
+    dictionary::update(std::path::Path::new(&project_path), &entry)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn delete_dictionary_entry(project_path: String, id: i64) -> Result<(), String> {
+    dictionary::delete(std::path::Path::new(&project_path), id).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_dictionary_tags(project_path: String) -> Result<Vec<String>, String> {
+    dictionary::list_tags(std::path::Path::new(&project_path)).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_dictionary_highlight_tags(project_path: String) -> Result<Vec<String>, String> {
+    dictionary::get_highlight_tags(std::path::Path::new(&project_path))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_dictionary_highlight_tags(
+    project_path: String,
+    tags: Vec<String>,
+) -> Result<Vec<String>, String> {
+    dictionary::set_highlight_tags(std::path::Path::new(&project_path), &tags)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn find_dictionary_text_matches(
+    project_path: String,
+    ranges: Vec<DictionaryTextRange>,
+) -> Result<Vec<DictionaryTextMatch>, String> {
+    dictionary::find_text_matches(std::path::Path::new(&project_path), &ranges)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn import_dictionary(
+    project_path: String,
+    format: String,
+    bytes: Vec<u8>,
+) -> Result<DictionaryImportReport, String> {
+    let project_path = std::path::Path::new(&project_path);
+    match format.as_str() {
+        "json" => dictionary::import_json(project_path, &bytes),
+        "csv" => dictionary::import_csv(project_path, &bytes),
+        _ => return Err("unsupported_dictionary_format".into()),
+    }
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn import_dictionary_file(
+    project_path: String,
+    source_path: String,
+    format: String,
+) -> Result<DictionaryImportReport, String> {
+    let source = std::path::Path::new(&source_path);
+    let metadata =
+        std::fs::metadata(source).map_err(|_| "dictionary_import_io_error".to_string())?;
+    if !metadata.is_file() || metadata.len() > 20 * 1024 * 1024 {
+        return Err("dictionary_import_size_limit".into());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    std::fs::File::open(source)
+        .map_err(|_| "dictionary_import_io_error".to_string())?
+        .take(20 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "dictionary_import_io_error".to_string())?;
+    if bytes.len() > 20 * 1024 * 1024 {
+        return Err("dictionary_import_size_limit".into());
+    }
+    import_dictionary(project_path, format, bytes)
+}
+
+#[tauri::command]
+fn save_dictionary_export(
+    project_path: String,
+    relative_path: String,
+    format: String,
+    overwrite: bool,
+) -> Result<(), String> {
+    let project = std::path::Path::new(&project_path);
+    let bytes = match format.as_str() {
+        "json" => dictionary::export_json(project),
+        "csv" => dictionary::export_csv(project),
+        _ => return Err("unsupported_dictionary_format".into()),
+    }
+    .map_err(|error| error.to_string())?;
+    save_project_export(project, &relative_path, &bytes, overwrite)
+        .map_err(|error| error.to_string())
+}
+
 #[derive(Default)]
 struct PrototypeTasks(Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
 
@@ -323,7 +472,19 @@ pub fn run() {
             set_workspace_session,
             get_recovery_drafts,
             set_recovery_draft,
-            delete_recovery_draft
+            delete_recovery_draft,
+            list_dictionary_entries,
+            search_all_project_dictionaries,
+            add_dictionary_entry,
+            update_dictionary_entry,
+            delete_dictionary_entry,
+            list_dictionary_tags,
+            get_dictionary_highlight_tags,
+            set_dictionary_highlight_tags,
+            find_dictionary_text_matches,
+            import_dictionary,
+            import_dictionary_file,
+            save_dictionary_export
         ])
         .run(tauri::generate_context!())
         .expect("Ошибка запуска T Workspace prototype");

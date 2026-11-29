@@ -27,3 +27,19 @@ The npm audit for the current install reported zero known vulnerabilities. This 
 | `@codemirror/view` | 6.43.15 | MIT | Viewport-aware CodeMirror decorations |
 
 Versions are pinned in `Cargo.lock` and `package-lock.json`. `rusqlite` uses `default-features = false` and `bundled`; SQLCipher, OpenSSL, rusqlite cache and SQLite WASM features are not enabled. This section records the direct and relevant bundled components for Stage 4 only; it is not a complete audit of the dependency graph or final installer.
+
+## Stage 5 additions
+
+| Component | Version | License | Use |
+| --- | --- | --- | --- |
+| `reqwest` | 0.13.5 | MIT OR Apache-2.0 | Official Google Translate and DeepL HTTP APIs; default features disabled, `json`, `rustls`, and `system-proxy` enabled; redirects disabled in provider clients |
+| `sha2` | 0.11.2 | MIT OR Apache-2.0 | SHA-256 for document revisions and translation-cache keys |
+| `tokio` | 1.54.1 | MIT | Already pulled by Tauri/Reqwest and used by Tauri's runtime; no direct Tokio dependency added |
+| `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | TLS implementation selected by Reqwest's `rustls` feature |
+| `aws-lc-sys` / AWS-LC | 0.47.0 / 1.19.0 | ISC, Apache-2.0, MIT, BSD-3-Clause, MIT-0 alternatives | Cryptographic backend selected by Reqwest's Rustls feature; package metadata lists component licenses |
+
+Versions are pinned in `Cargo.lock`. `reqwest` 0.13.5 declares Rust 1.85; `sha2` 0.11.2 declares Rust 1.88. Current CI uses Rust stable. The Windows dependency graph also contains Tauri-related `cssparser`/`selectors` packages under MPL-2.0; `cargo metadata` reports additional platform/optional packages. This is a dependency-graph finding, not a complete packaged-artifact audit. Distribution still needs a complete license and notice review, including MPL source/notice obligations and all target-specific packages.
+
+CI runs `npm run check:licenses`. It walks Cargo's resolved workspace dependency graph and checks installed npm package metadata against the permissive-license allowlist. The exact current MPL-2.0 Tauri versions above are recorded exceptions with warnings; new MPL versions, unknown licenses, and missing license metadata fail the check. Optional npm packages for other operating systems that are not installed on the runner and the final installers still require platform-specific review.
+
+Official API references checked for this stage: [Google Translate v2](https://docs.cloud.google.com/translate/docs/reference/rest/v2/translate), [Google Cloud Translation pricing](https://cloud.google.com/products/translate/pricing), [DeepL Translate API](https://developers.deepl.com/api-reference/translate/request-translation), [DeepL authentication](https://developers.deepl.com/docs/getting-started/auth), and [DeepL API plans](https://support.deepl.com/hc/en-us/articles/360021200939-DeepL-API-plans). These services require provider credentials; price and quota conditions can change, and no cost-free access is promised.

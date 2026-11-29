@@ -21,6 +21,12 @@ use tworkspace_core::project::{
     FileSystemProjectRepository, ProjectError, ProjectRepository, ProjectSummary,
 };
 use tworkspace_core::settings::{load_global_settings, save_global_settings, GlobalSettings};
+mod translation_commands;
+use translation_commands::{
+    cancel_translation_task, create_full_translation_job, list_translation_jobs,
+    start_full_translation_job, start_selected_translation, stop_full_translation_job,
+    test_translation_connection, translate_cache_clear, TranslationTasks,
+};
 
 fn config_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     app.path()
@@ -453,10 +459,19 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(PrototypeTasks::default())
+        .manage(TranslationTasks::default())
         .invoke_handler(tauri::generate_handler![
             prototype_ping,
             start_prototype_task,
             cancel_prototype_task,
+            start_selected_translation,
+            cancel_translation_task,
+            translate_cache_clear,
+            test_translation_connection,
+            list_translation_jobs,
+            create_full_translation_job,
+            start_full_translation_job,
+            stop_full_translation_job,
             get_global_settings,
             set_global_settings,
             create_project,
@@ -497,8 +512,47 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{percent_decode_header, prototype_ping, run_prototype_work};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
     use std::time::Duration;
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 2048];
+        let mut expected = None;
+        loop {
+            let read = stream.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+            if expected.is_none() {
+                if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+                    let body_length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    expected = Some(end + 4 + body_length);
+                }
+            }
+            if expected.is_some_and(|end| bytes.len() >= end) {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn mock_response(stream: &mut TcpStream, body: &str) {
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        stream.flush().unwrap();
+    }
 
     #[test]
     fn ping_returns_the_trimmed_message() {
@@ -545,5 +599,73 @@ mod tests {
 
         assert!(!complete);
         assert!(steps.is_empty());
+    }
+
+    #[test]
+    fn libretranslate_compatible_provider_uses_languages_and_translate_endpoints() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_http_request(&mut stream);
+                sender.send(request.clone()).unwrap();
+                if index == 0 {
+                    assert!(request.starts_with("GET /languages "));
+                    mock_response(
+                        &mut stream,
+                        r#"[{"code":"en","name":"English","targets":["ru"]},{"code":"ru","name":"Russian","targets":[]}]"#,
+                    );
+                } else {
+                    assert!(request.starts_with("POST /translate "));
+                    assert!(request.contains("test-local-api-key"));
+                    mock_response(&mut stream, r#"{"translatedText":"Привет"}"#);
+                }
+            }
+        });
+        let base_url = format!("http://{address}");
+        let result = tauri::async_runtime::block_on(async {
+            let languages = tworkspace_core::translation::check_connection(
+                tworkspace_core::translation::TranslationProviderId::LibreTranslate,
+                "test-local-api-key",
+                &base_url,
+                5,
+            )
+            .await
+            .unwrap();
+            let translated = tworkspace_core::translation::translate(
+                &tworkspace_core::translation::TranslationRequest {
+                    provider: tworkspace_core::translation::TranslationProviderId::LibreTranslate,
+                    source_language: "en".into(),
+                    target_language: "ru".into(),
+                    text: "Hello".into(),
+                    api_key: "test-local-api-key".into(),
+                    provider_url: base_url,
+                    provider_config_id: "local-test".into(),
+                    timeout_seconds: 5,
+                    max_text_bytes: 1024,
+                    force: false,
+                },
+            )
+            .await
+            .unwrap();
+            (languages, translated)
+        });
+        assert_eq!(
+            result
+                .0
+                .iter()
+                .map(|language| language.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["en", "ru"]
+        );
+        assert_eq!(result.1, "Привет");
+        let get_request = receiver.recv().unwrap();
+        let post_request = receiver.recv().unwrap();
+        assert!(!get_request.contains("test-local-api-key"));
+        assert!(post_request.contains("\"source\":\"en\""));
+        assert!(post_request.contains("\"target\":\"ru\""));
+        server.join().unwrap();
     }
 }

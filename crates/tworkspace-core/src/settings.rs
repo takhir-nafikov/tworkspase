@@ -1,10 +1,34 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 const MAX_RECENT_PROJECTS: usize = 10;
+pub const DEFAULT_LIBRETRANSLATE_URL: &str = "http://127.0.0.1:5000";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalTranslatorConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub model_label: String,
+    #[serde(default = "default_translator_timeout")]
+    pub timeout_seconds: u16,
+    #[serde(default = "default_translator_max_text")]
+    pub max_text_bytes: u32,
+    #[serde(default)]
+    pub request_delay_ms: u32,
+}
+
+fn default_translator_timeout() -> u16 {
+    120
+}
+fn default_translator_max_text() -> u32 {
+    100_000
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -29,6 +53,50 @@ pub struct GlobalSettings {
     pub locale: Locale,
     pub theme: ThemeMode,
     pub recent_projects: Vec<PathBuf>,
+    #[serde(default = "default_libretranslate_url")]
+    pub libretranslate_url: String,
+    #[serde(default)]
+    pub local_translators: Vec<LocalTranslatorConfig>,
+}
+
+fn default_libretranslate_url() -> String {
+    DEFAULT_LIBRETRANSLATE_URL.to_string()
+}
+
+pub fn is_valid_libretranslate_url(raw: &str) -> bool {
+    if raw.trim().is_empty() || raw.len() > 2048 {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+fn valid_local_translators(configs: &[LocalTranslatorConfig]) -> bool {
+    if configs.is_empty() || configs.len() > 32 {
+        return false;
+    }
+    let mut ids = HashSet::new();
+    configs.iter().all(|config| {
+        !config.id.trim().is_empty()
+            && config.id.len() <= 128
+            && ids.insert(config.id.as_str())
+            && !config.name.trim().is_empty()
+            && config.name.len() <= 128
+            && config.model_label.len() <= 256
+            && is_valid_libretranslate_url(&config.base_url)
+            && config.timeout_seconds > 0
+            && config.timeout_seconds <= 600
+            && config.max_text_bytes > 0
+            && config.max_text_bytes <= 1_000_000
+            && config.request_delay_ms <= 60_000
+    })
 }
 
 impl Default for GlobalSettings {
@@ -38,6 +106,16 @@ impl Default for GlobalSettings {
             locale: Locale::Ru,
             theme: ThemeMode::System,
             recent_projects: Vec::new(),
+            libretranslate_url: default_libretranslate_url(),
+            local_translators: vec![LocalTranslatorConfig {
+                id: "local-default".into(),
+                name: "Local server".into(),
+                base_url: default_libretranslate_url(),
+                model_label: String::new(),
+                timeout_seconds: 120,
+                max_text_bytes: 100_000,
+                request_delay_ms: 0,
+            }],
         }
     }
 }
@@ -96,12 +174,29 @@ pub fn load_global_settings(config_dir: &Path) -> Result<GlobalSettings, Setting
         }
         Err(_) => return Err(SettingsError::Io),
     };
-    let settings: GlobalSettings =
+    let mut settings: GlobalSettings =
         serde_json::from_slice(&data).map_err(|_| SettingsError::Invalid)?;
     if settings.schema_version != SETTINGS_SCHEMA_VERSION {
         return Err(SettingsError::UnsupportedSchema(settings.schema_version));
     }
     if settings.recent_projects.len() > MAX_RECENT_PROJECTS {
+        return Err(SettingsError::Invalid);
+    }
+    if !is_valid_libretranslate_url(&settings.libretranslate_url) {
+        settings.libretranslate_url = default_libretranslate_url();
+    }
+    if settings.local_translators.is_empty() {
+        settings.local_translators.push(LocalTranslatorConfig {
+            id: "local-default".into(),
+            name: "Local server".into(),
+            base_url: settings.libretranslate_url.clone(),
+            model_label: String::new(),
+            timeout_seconds: 120,
+            max_text_bytes: 100_000,
+            request_delay_ms: 0,
+        });
+    }
+    if !valid_local_translators(&settings.local_translators) {
         return Err(SettingsError::Invalid);
     }
     Ok(settings)
@@ -113,6 +208,8 @@ pub fn save_global_settings(
 ) -> Result<(), SettingsError> {
     if settings.schema_version != SETTINGS_SCHEMA_VERSION
         || settings.recent_projects.len() > MAX_RECENT_PROJECTS
+        || !is_valid_libretranslate_url(&settings.libretranslate_url)
+        || !valid_local_translators(&settings.local_translators)
     {
         return Err(SettingsError::Invalid);
     }
@@ -127,7 +224,10 @@ pub fn project_settings_path(project_path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_global_settings, save_global_settings, GlobalSettings, Locale, ThemeMode};
+    use super::{
+        is_valid_libretranslate_url, load_global_settings, save_global_settings, GlobalSettings,
+        Locale, ThemeMode, DEFAULT_LIBRETRANSLATE_URL,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -161,6 +261,34 @@ mod tests {
         let settings = load_global_settings(&temp.0).unwrap();
         assert_eq!(settings.locale, Locale::Ru);
         assert_eq!(settings.theme, ThemeMode::System);
+    }
+
+    #[test]
+    fn older_settings_receive_default_libretranslate_url() {
+        let temp = TestDirectory::new();
+        fs::write(
+            temp.0.join("settings.json"),
+            r#"{"schema_version":1,"locale":"ru","theme":"system","recent_projects":[]}"#,
+        )
+        .unwrap();
+        let settings = load_global_settings(&temp.0).unwrap();
+        assert_eq!(settings.libretranslate_url, DEFAULT_LIBRETRANSLATE_URL);
+        assert_eq!(settings.local_translators.len(), 1);
+        assert_eq!(
+            settings.local_translators[0].base_url,
+            DEFAULT_LIBRETRANSLATE_URL
+        );
+    }
+
+    #[test]
+    fn invalid_libretranslate_urls_are_not_saved() {
+        let temp = TestDirectory::new();
+        let settings = GlobalSettings {
+            libretranslate_url: "http://user:secret@localhost:5000".into(),
+            ..GlobalSettings::default()
+        };
+        assert!(save_global_settings(&temp.0, &settings).is_err());
+        assert!(is_valid_libretranslate_url(DEFAULT_LIBRETRANSLATE_URL));
     }
 
     #[test]

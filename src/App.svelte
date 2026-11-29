@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { open as openNativeDialog } from '@tauri-apps/plugin-dialog';
   import { createDockview, themeDark, themeLight, type IContentRenderer, type GroupPanelPartInitParameters } from 'dockview';
   import { EditorView, basicSetup } from 'codemirror';
@@ -27,6 +28,35 @@
   let exportFormat = $state<ExportFormat>('md');
   let exportChapters = $state<Array<{ relative_path: string; name: string; selected: boolean }>>([]);
   let dictionaryOpen = $state(false);
+  let translationOpen = $state(false);
+  let translationMode = $state<'selection' | 'document'>('selection');
+  let translationProvider = $state<'google' | 'deepl' | 'libretranslate'>('google');
+  let libreTranslateUrl = $state('http://127.0.0.1:5000');
+  let persistedLibreTranslateUrl = $state('http://127.0.0.1:5000');
+  type LocalTranslatorConfig = { id: string; name: string; base_url: string; model_label: string; timeout_seconds: number; max_text_bytes: number; request_delay_ms: number };
+  let localTranslators = $state<LocalTranslatorConfig[]>([{ id: 'local-default', name: 'Local server', base_url: 'http://127.0.0.1:5000', model_label: '', timeout_seconds: 120, max_text_bytes: 100000, request_delay_ms: 0 }]);
+  let selectedLocalTranslatorId = $state('local-default');
+  let localTranslatorName = $state('Local server');
+  let localTranslatorModel = $state('');
+  let localTranslatorTimeout = $state(120);
+  let localTranslatorMaxText = $state(100000);
+  let localTranslatorDelay = $state(0);
+  let localTranslatorKeys = $state<Record<string, string>>({});
+  let translationApiKey = $state('');
+  let translationForce = $state(false);
+  let translationSourceLanguage = $state('auto');
+  let translationTargetLanguage = $state('ru');
+  let translationError = $state('');
+  let translationNotice = $state('');
+  let translationResult = $state('');
+  let translationTaskId = $state('');
+  let translationBusy = $state(false);
+  let translationTesting = $state(false);
+  let translationLanguages = $state<Array<{ code: string; name: string }>>([]);
+  let translationBlockSize = $state(4000);
+  let translationInterval = $state(1000);
+  let translationJobs = $state<TranslationJob[]>([]);
+  let activeTranslationJob = $state('');
   let dictionaryBusy = $state(false);
   let dictionaryEntries = $state<DictionaryEntry[]>([]);
   let globalDictionaryEntries = $state<GlobalDictionaryEntry[]>([]);
@@ -62,9 +92,10 @@
   let panelSequence = 2;
   let treeRefreshTimer: ReturnType<typeof setInterval> | undefined;
   let sessionSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  let unlistenTranslation: UnlistenFn | undefined;
 
   type ProjectSummary = { path: string; manifest: { schema_version: number; name: string } };
-  type GlobalSettings = { schema_version: number; locale: Locale; theme: 'system' | 'light' | 'dark'; recent_projects: string[] };
+  type GlobalSettings = { schema_version: number; locale: Locale; theme: 'system' | 'light' | 'dark'; recent_projects: string[]; libretranslate_url: string; local_translators?: LocalTranslatorConfig[] };
   type ProjectEntry = { relative_path: string; name: string; directory: boolean };
   type RecoveryDraft = { relative_path: string; content: string; saved_unix_ms: number };
   type WorkspaceSession = { schema_version: number; layout: Record<string, unknown> | null };
@@ -72,6 +103,8 @@
   type DictionaryImportReport = { imported: number; duplicates: number; issues: Array<{ row: number; code: string; message: string; existing_entry_id: number | null }> };
   type GlobalDictionaryEntry = { project_path: string; project_name: string; entry: DictionaryEntry };
   type DictionaryTextMatch = { start: number; end: number; translation: string };
+  type TranslationJob = { id: string; source_path: string; output_path: string; source_hash: string; source_language: string; target_language: string; provider: 'google' | 'deepl' | 'libretranslate'; provider_config_id: string; provider_url: string; timeout_seconds: number; max_text_bytes: number; status: string; total_blocks: number; completed_blocks: number; failed_blocks: number; failed_block_ordinals: number[]; error_code: string | null; retry_after_unix_ms: number | null; created_unix_ms: number };
+  type TranslationEvent = { task_id: string; job_id: string | null; status: string; translated_text: string | null; error_code: string | null; retry_after_seconds: number | null; completed_blocks: number | null; total_blocks: number | null; output_path: string | null };
   let dictionaryRows = $derived(dictionaryScope === 'all' ? globalDictionaryEntries : dictionaryEntries.map((entry) => ({ project_path: projectSummary?.path ?? '', project_name: projectSummary?.manifest.name ?? '', entry })));
   function emptyDictionaryEntry(expression = ''): DictionaryEntry { return { id: null, expression, translation: '', additional_values: [], source_language: 'en', target_language: 'ru', context: '', source_document: '', source_chapter: '', note: '', tags: ['name'], created_unix_ms: 0, modified_unix_ms: 0 }; }
   const dictionaryHighlightPlugin = ViewPlugin.fromClass(class {
@@ -157,6 +190,135 @@
     if (code === 'archive_limit_exceeded') return t('importArchiveLimit');
     if (code === 'unsupported_format') return t('documentUnsupported');
     return t('documentError');
+  }
+
+  function translationErrorText(error: unknown) {
+    const code = String(error).split(':')[0];
+    const match = String(error).match(/^translation_retry_after:(\d+)/);
+    if (match) return t('translationRetryAfter').replace('{seconds}', match[1]);
+    if (code === 'translation_auth_error') return t('translationAuthError');
+    if (code === 'translation_quota' || code === 'translation_quota_or_permission') return t('translationQuota');
+    if (code === 'translation_network_error') return t('translationNetworkError');
+    if (code === 'translation_output_exists') return t('translationOutputExists');
+    if (code === 'translation_output_conflict') return t('translationOutputConflict');
+    if (code === 'translation_output_error') return t('translationOutputError');
+    if (code === 'translation_source_changed') return t('translationSourceChanged');
+    if (code === 'translation_text_document_required') return t('translationTextOnly');
+    if (code === 'translation_invalid_endpoint') return t('translationInvalidEndpoint');
+    return t('translationError');
+  }
+
+  function openTranslation(mode: 'selection' | 'document') {
+    translationMode = mode;
+    if (mode === 'document') selectedDocumentPath = String(dockviewApi?.activePanel?.api.getParameters().relativePath ?? '');
+    translationProvider = 'google';
+    translationError = '';
+    translationNotice = '';
+    translationResult = '';
+    translationForce = false;
+    translationOpen = true;
+    void refreshTranslationJobs();
+  }
+
+  async function refreshTranslationJobs() {
+    if (!projectSummary) return;
+    try { translationJobs = await invoke<TranslationJob[]>('list_translation_jobs', { projectPath: projectSummary.path }); }
+    catch { translationJobs = []; }
+  }
+
+  function newTranslationTaskId() { return `translation-${Date.now()}-${Math.random().toString(16).slice(2)}`; }
+
+  function activeTranslationKey(provider = translationProvider, endpoint = libreTranslateUrl, configId = selectedLocalTranslatorId) {
+    if (provider !== 'libretranslate') return translationApiKey;
+    const config = localTranslators.find((item) => item.id === configId) ?? localTranslators.find((item) => item.base_url === endpoint);
+    return config ? (localTranslatorKeys[config.id] ?? '') : '';
+  }
+
+  function activeLocalConfig() { return localTranslators.find((config) => config.id === selectedLocalTranslatorId); }
+
+  async function startSelectedTranslation() {
+    if (!projectSummary || !selectedText.trim() || (translationProvider !== 'libretranslate' && !translationApiKey.trim())) return;
+    translationError = '';
+    translationNotice = '';
+    translationBusy = true;
+    translationTaskId = newTranslationTaskId();
+    try {
+      await invoke('start_selected_translation', {
+        projectPath: projectSummary.path,
+        taskId: translationTaskId,
+        request: { provider: translationProvider, source_language: translationSourceLanguage, target_language: translationTargetLanguage, text: selectedText, api_key: activeTranslationKey(), provider_url: libreTranslateUrl, provider_config_id: translationProvider === 'libretranslate' ? selectedLocalTranslatorId : '', timeout_seconds: translationProvider === 'libretranslate' ? (activeLocalConfig()?.timeout_seconds ?? 120) : 45, max_text_bytes: translationProvider === 'libretranslate' ? (activeLocalConfig()?.max_text_bytes ?? 100000) : 100000, force: translationForce },
+      });
+    } catch (error) { translationBusy = false; translationError = translationErrorText(error); }
+  }
+
+  async function createAndStartFullTranslation(retryFailed = false, jobId?: string, retryOrdinal?: number) {
+    const selectedJob = jobId ? translationJobs.find((item) => item.id === jobId) : undefined;
+    const effectiveProvider = selectedJob?.provider ?? translationProvider;
+    const effectiveEndpoint = selectedJob?.provider_url ?? libreTranslateUrl;
+    const apiKey = activeTranslationKey(effectiveProvider, effectiveEndpoint, selectedJob?.provider_config_id);
+    if (!projectSummary || (!selectedDocumentPath && !jobId) || (effectiveProvider !== 'libretranslate' && !apiKey.trim())) return;
+    translationError = '';
+    translationNotice = '';
+    translationBusy = true;
+    try {
+      let job: TranslationJob;
+      if (jobId) job = translationJobs.find((item) => item.id === jobId)!;
+      else {
+        job = await invoke<TranslationJob>('create_full_translation_job', {
+          projectPath: projectSummary.path, sourcePath: selectedDocumentPath,
+          sourceLanguage: translationSourceLanguage, targetLanguage: translationTargetLanguage,
+          options: {
+            provider: translationProvider, providerConfigId: translationProvider === 'libretranslate' ? selectedLocalTranslatorId : '', providerUrl: libreTranslateUrl,
+            timeoutSeconds: translationProvider === 'libretranslate' ? (activeLocalConfig()?.timeout_seconds ?? 120) : 45,
+            maxTextBytes: translationProvider === 'libretranslate' ? (activeLocalConfig()?.max_text_bytes ?? 100000) : 100000,
+            blockSize: Math.max(1, Math.min(10000, translationProvider === 'libretranslate' ? Math.floor((activeLocalConfig()?.max_text_bytes ?? 100000) / 4) : 100000, Number(translationBlockSize) || 4000)),
+          },
+        });
+        await refreshProjectTree();
+      }
+      activeTranslationJob = job.id;
+      translationTaskId = job.id;
+      await invoke('start_full_translation_job', {
+        projectPath: projectSummary.path, jobId: job.id,
+        options: { apiKey, retryFailed, retryOrdinal: retryOrdinal ?? null, intervalMs: Math.max(0, Math.min(60000, Number(translationInterval) || 0), effectiveProvider === 'libretranslate' ? (selectedJob ? (localTranslators.find((item) => item.id === selectedJob.provider_config_id)?.request_delay_ms ?? 0) : (activeLocalConfig()?.request_delay_ms ?? 0)) : 0) },
+      });
+      await refreshTranslationJobs();
+    } catch (error) { translationBusy = false; translationError = translationErrorText(error); await refreshTranslationJobs(); }
+  }
+
+  async function stopTranslation(status: 'paused' | 'cancelled') {
+    if (!projectSummary || !activeTranslationJob) return;
+    try { await invoke('stop_full_translation_job', { projectPath: projectSummary.path, jobId: activeTranslationJob, status }); }
+    catch (error) { translationError = translationErrorText(error); }
+    translationBusy = false;
+    translationNotice = status === 'paused' ? t('translationPaused') : t('translationCancelled');
+    await refreshTranslationJobs();
+    await refreshProjectTree();
+  }
+
+  async function cancelSelectedTranslation() {
+    if (!translationTaskId) return;
+    try { await invoke('cancel_translation_task', { taskId: translationTaskId }); }
+    catch (error) { translationError = translationErrorText(error); }
+    translationBusy = false;
+    translationNotice = t('translationCancelled');
+  }
+
+  async function testTranslationConnection() {
+    if (translationProvider !== 'libretranslate' && !translationApiKey.trim()) return;
+    translationTesting = true;
+    translationError = '';
+    translationNotice = '';
+    try {
+      translationLanguages = await invoke<Array<{ code: string; name: string }>>('test_translation_connection', { provider: translationProvider, apiKey: activeTranslationKey(), providerUrl: libreTranslateUrl, timeoutSeconds: translationProvider === 'libretranslate' ? (activeLocalConfig()?.timeout_seconds ?? 120) : 45 });
+      if (translationProvider === 'libretranslate' && translationLanguages.length) {
+        const available = new Set(translationLanguages.map((language) => language.code));
+        if (!available.has(translationTargetLanguage)) translationTargetLanguage = translationLanguages[0].code;
+        if (translationSourceLanguage !== 'auto' && !available.has(translationSourceLanguage)) translationSourceLanguage = translationLanguages[0].code;
+      }
+      translationNotice = translationProvider === 'libretranslate' ? `${t('translationConnectionOk')} · ${translationLanguages.map((language) => language.code).join(', ')}` : t('translationConnectionOk');
+    } catch (error) { translationError = translationErrorText(error); }
+    finally { translationTesting = false; }
   }
 
   function projectErrorText(error: unknown) {
@@ -311,26 +473,21 @@
       window.addEventListener('tworkspace-locale-change', this.onLocaleChange);
       this.api.onDidParametersChange((params) => {
         scheduleSessionSave();
-        const nextPath = typeof params.relativePath === 'string' ? params.relativePath : undefined;
+        let nextPath = typeof params.relativePath === 'string' && params.relativePath ? params.relativePath : undefined;
         const nextEditable = params.mode === 'edit';
+        if (!nextPath && this.path) {
+          nextPath = this.path;
+          this.api?.updateParameters({ ...params, relativePath: this.path });
+        }
         const viewMissing = !!nextPath && this.body?.childElementCount === 0;
-        if (this.path !== nextPath || (nextPath && (!this.contentLoaded || viewMissing) && this.loadingPath !== nextPath)) {
+        if (this.path === nextPath && this.contentLoaded && viewMissing) {
+          this.restoreRenderedView();
+        } else if (this.path !== nextPath || (nextPath && !this.contentLoaded && this.loadingPath !== nextPath)) {
           const sequence = ++this.navigationSequence;
           void this.navigateTo(nextPath, nextEditable, sequence);
         } else if (this.editable !== nextEditable) {
           this.editable = nextEditable;
           this.applyEditableMode();
-        }
-      });
-      this.api.onDidActiveChange(({ isActive }) => {
-        if (!isActive || this.disposed) return;
-        const params = this.api?.getParameters() ?? {};
-        const path = typeof params.relativePath === 'string' ? params.relativePath : undefined;
-        const mode = params.mode === 'edit';
-        const viewMissing = !!path && this.body?.childElementCount === 0;
-        if (this.path !== path || (path && (!this.contentLoaded || viewMissing) && this.loadingPath !== path)) {
-          const sequence = ++this.navigationSequence;
-          void this.openDocument(path, mode, sequence);
         }
       });
       void this.openDocument(
@@ -374,11 +531,14 @@
 
     private async navigateTo(path: string | undefined, editable: boolean, sequence: number) {
       await this.flushRecovery();
+      if (this.disposed || sequence !== this.navigationSequence) return;
       if (this.dirty) await this.saveNow();
+      if (this.disposed || sequence !== this.navigationSequence) return;
       if (this.dirty) await this.flushRecovery();
+      if (this.disposed || sequence !== this.navigationSequence) return;
       if (this.dirty && !this.failedConflict) await this.saveNow();
       if (this.disposed || sequence !== this.navigationSequence) return;
-      await this.openDocument(path, editable);
+      await this.openDocument(path, editable, sequence);
     }
 
     private destroyEditor() {
@@ -408,6 +568,12 @@
       };
       if (idleWindow.requestIdleCallback) idleWindow.requestIdleCallback(cleanup, { timeout: 1500 });
       else window.setTimeout(cleanup, 0);
+    }
+
+    private restoreRenderedView() {
+      if (!this.body || this.body.childElementCount > 0) return;
+      const retainedView = this.editor?.dom.parentElement ?? this.pdfViewer?.element ?? this.epubViewer?.element;
+      if (retainedView) this.body.append(retainedView);
     }
 
     private readonly onScroll = () => {
@@ -490,10 +656,17 @@
     }
 
     private async openDocument(path: string | undefined, editable: boolean, expectedSequence?: number) {
+      if (expectedSequence !== undefined && (this.disposed || expectedSequence !== this.navigationSequence)) return;
+      if (!path && this.path) {
+        this.api?.updateParameters({ ...(this.api.getParameters() ?? {}), relativePath: this.path });
+        return;
+      }
       this.clearTimers();
       this.destroyEditor();
       this.disposeViewersLater();
       this.path = path;
+      selectedDocumentPath = path ?? '';
+      selectedText = '';
       this.contentLoaded = false;
       this.loadingPath = path;
       this.editable = editable;
@@ -788,9 +961,61 @@
   }
 
   async function persistSettings() {
-    const settings: GlobalSettings = { schema_version: 1, locale, theme: themeMode, recent_projects: recentProjects.slice(0, 10) };
+    const settings: GlobalSettings = { schema_version: 1, locale, theme: themeMode, recent_projects: recentProjects.slice(0, 10), libretranslate_url: persistedLibreTranslateUrl, local_translators: localTranslators };
     try { await invoke('set_global_settings', { settings }); }
     catch { localStorage.setItem('tworkspace-global-settings', JSON.stringify(settings)); }
+  }
+
+  function isValidLibreTranslateUrl(value: string) {
+    const raw = value.trim();
+    if (!raw || raw.length > 2048 || raw.includes('?') || raw.includes('#')) return false;
+    try {
+      const url = new URL(raw);
+      return (url.protocol === 'http:' || url.protocol === 'https:') && !!url.hostname && !url.username && !url.password;
+    } catch { return false; }
+  }
+
+  function saveLibreTranslateUrl() {
+    const candidate = libreTranslateUrl.trim();
+    if (!isValidLibreTranslateUrl(candidate)) {
+      translationError = t('translationInvalidEndpoint');
+      return;
+    }
+    libreTranslateUrl = candidate;
+    persistedLibreTranslateUrl = candidate;
+    translationError = '';
+    void persistSettings();
+  }
+
+  function selectLocalTranslator(id: string) {
+    const config = localTranslators.find((item) => item.id === id);
+    if (!config) return;
+    selectedLocalTranslatorId = id;
+    localTranslatorName = config.name;
+    localTranslatorModel = config.model_label;
+    localTranslatorTimeout = config.timeout_seconds;
+    localTranslatorMaxText = config.max_text_bytes;
+    localTranslatorDelay = config.request_delay_ms;
+    libreTranslateUrl = config.base_url;
+    persistedLibreTranslateUrl = config.base_url;
+  }
+
+  function saveLocalTranslator() {
+    const url = libreTranslateUrl.trim();
+    if (!isValidLibreTranslateUrl(url)) { translationError = t('translationInvalidEndpoint'); return; }
+    const current = localTranslators.find((item) => item.id === selectedLocalTranslatorId);
+    const config: LocalTranslatorConfig = { id: current?.id ?? `local-${crypto.randomUUID()}`, name: localTranslatorName.trim() || t('translationLocalDefaultName'), base_url: url, model_label: localTranslatorModel.trim(), timeout_seconds: Math.max(1, Math.min(600, Number(localTranslatorTimeout) || 120)), max_text_bytes: Math.max(256, Math.min(1000000, Number(localTranslatorMaxText) || 100000)), request_delay_ms: Math.max(0, Math.min(60000, Number(localTranslatorDelay) || 0)) };
+    localTranslators = current ? localTranslators.map((item) => item.id === current.id ? config : item) : [...localTranslators, config];
+    selectedLocalTranslatorId = config.id;
+    persistedLibreTranslateUrl = url;
+    translationError = '';
+    void persistSettings();
+  }
+
+  function addLocalTranslator() {
+    const config: LocalTranslatorConfig = { id: `local-${crypto.randomUUID()}`, name: t('translationLocalDefaultName'), base_url: 'http://127.0.0.1:5000', model_label: '', timeout_seconds: 120, max_text_bytes: 100000, request_delay_ms: 0 };
+    localTranslators = [...localTranslators, config];
+    selectLocalTranslator(config.id);
   }
 
   async function loadSettings() {
@@ -799,12 +1024,28 @@
       locale = settings.locale;
       themeMode = settings.theme;
       recentProjects = settings.recent_projects.map(String);
+      if (Array.isArray(settings.local_translators) && settings.local_translators.length) {
+        localTranslators = settings.local_translators;
+        selectLocalTranslator(settings.local_translators[0].id);
+      }
+      if (typeof settings.libretranslate_url === 'string' && isValidLibreTranslateUrl(settings.libretranslate_url)) {
+        libreTranslateUrl = settings.libretranslate_url;
+        persistedLibreTranslateUrl = settings.libretranslate_url;
+      }
     } catch {
       try {
         const settings = JSON.parse(localStorage.getItem('tworkspace-global-settings') ?? '{}') as Partial<GlobalSettings>;
         if (settings.locale === 'ru' || settings.locale === 'en') locale = settings.locale;
         if (settings.theme === 'system' || settings.theme === 'light' || settings.theme === 'dark') themeMode = settings.theme;
         if (Array.isArray(settings.recent_projects)) recentProjects = settings.recent_projects.map(String).slice(0, 10);
+        if (Array.isArray(settings.local_translators) && settings.local_translators.length) {
+          localTranslators = settings.local_translators;
+          selectLocalTranslator(settings.local_translators[0].id);
+        }
+        if (typeof settings.libretranslate_url === 'string' && isValidLibreTranslateUrl(settings.libretranslate_url)) {
+          libreTranslateUrl = settings.libretranslate_url;
+          persistedLibreTranslateUrl = settings.libretranslate_url;
+        }
       } catch { /* Use defaults. */ }
     }
     applyTheme();
@@ -1147,12 +1388,33 @@
     await refreshProjectTree();
     await refreshDictionaryHighlights().catch(() => { dictionaryHighlightEntries = []; });
     const session = await invoke<WorkspaceSession>('get_workspace_session', { projectPath: summary.path }).catch(() => null);
+    const serializedPanelsValue = session?.layout?.panels;
+    const serializedPanels = serializedPanelsValue && typeof serializedPanelsValue === 'object' && !Array.isArray(serializedPanelsValue)
+      ? serializedPanelsValue as Record<string, { title?: string; component?: string; params?: Record<string, unknown> }>
+      : {};
     await tick();
     dockviewApi?.dispose();
     dockviewApi = createDockview(dockHost!, { theme: dockviewTheme(), createComponent: () => new DocumentPanel() });
     if (session?.layout) {
       try { dockviewApi.fromJSON(session.layout); }
       catch { dockviewApi.clear(); }
+    }
+    for (const [id, savedPanel] of Object.entries(serializedPanels)) {
+      const existingPanel = dockviewApi.panels.find((panel) => panel.id === id);
+      if (!existingPanel) {
+        dockviewApi.addPanel({
+          id,
+          title: savedPanel.title ?? String(savedPanel.params?.relativePath ?? t('newDocumentTab')),
+          component: 'document',
+          params: savedPanel.params ?? {},
+        });
+        continue;
+      }
+      const savedPath = savedPanel.params?.relativePath;
+      const currentParams = existingPanel.api.getParameters();
+      if (typeof savedPath === 'string' && typeof currentParams.relativePath !== 'string') {
+        existingPanel.api.updateParameters({ ...savedPanel.params, ...currentParams, relativePath: savedPath });
+      }
     }
     if (dockviewApi.panels.length === 0) {
       dockviewApi.addPanel({ id: 'original', title: t('treeOriginals'), component: 'document', params: { mode: 'read' } });
@@ -1195,10 +1457,35 @@
   onMount(() => {
     void loadSettings();
     applyTheme();
+    let disposed = false;
+    void listen<TranslationEvent>('translation-task', (event) => {
+      const payload = event.payload;
+      if (payload.task_id === translationTaskId) {
+        if (payload.translated_text !== null) translationResult = payload.translated_text;
+        if (payload.status === 'complete' || payload.status === 'failed') {
+          translationBusy = false;
+          if (payload.error_code) translationError = translationErrorText(payload.error_code);
+          if (payload.retry_after_seconds !== null) translationError = t('translationRetryAfter').replace('{seconds}', String(payload.retry_after_seconds));
+        }
+      }
+      if (payload.job_id && payload.job_id === activeTranslationJob) {
+        if (payload.completed_blocks !== null && payload.total_blocks !== null) translationNotice = t('translationProgress').replace('{completed}', String(payload.completed_blocks)).replace('{total}', String(payload.total_blocks));
+        if (payload.status === 'completed' || payload.status === 'partial' || payload.status === 'quota_paused' || payload.status === 'source_changed') {
+          translationBusy = false;
+          if (payload.error_code) translationError = translationErrorText(payload.error_code);
+          if (payload.retry_after_seconds !== null) translationError = t('translationRetryAfter').replace('{seconds}', String(payload.retry_after_seconds));
+          if (payload.output_path) translationNotice = `${translationNotice} · ${payload.output_path}`;
+          void refreshProjectTree();
+        }
+        void refreshTranslationJobs();
+      }
+    }).then((unlisten) => { if (disposed) unlisten(); else unlistenTranslation = unlisten; });
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const onThemeChange = () => { if (themeMode === 'system') applyTheme(); };
     media.addEventListener('change', onThemeChange);
     return () => {
+      disposed = true;
+      unlistenTranslation?.();
       media.removeEventListener('change', onThemeChange);
       if (treeRefreshTimer) clearInterval(treeRefreshTimer);
       if (sessionSaveTimer) clearTimeout(sessionSaveTimer);
@@ -1248,7 +1535,7 @@
         <div class="rail-footer"><span class="status-dot"></span> {t('localPrototype')}</div>
       </aside>
       <section class="work-area" aria-label={t('workspace')}>
-        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={() => void openDictionary(selectedText)}>{t('dictionaryAddSelection')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
+        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={() => void openDictionary(selectedText)}>{t('dictionaryAddSelection')}</button><button class="toolbar-action" onclick={() => openTranslation('selection')} disabled={!selectedText.trim()}>{t('translateSelection')}</button><button class="toolbar-action" onclick={() => openTranslation('document')} disabled={!/\.(md|markdown|txt)$/i.test(selectedDocumentPath)}>{t('translateDocument')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
         <div class="dock-host" bind:this={dockHost}></div>
         <footer class="statusbar"><span class="saved-indicator"><span class="status-dot"></span>{documentStatus || t('sessionAutosaved')}</span><span>{t('stage')}</span></footer>
       </section>
@@ -1281,6 +1568,56 @@
               <article class="dictionary-row"><div><strong>{row.entry.expression}</strong><span>{row.entry.translation}</span><small>{row.entry.tags.join(', ')} · {row.project_name}</small></div><button class="icon-action" title={t('dictionaryEdit')} onclick={() => editDictionaryEntry(row)}>{t('dictionaryEdit')}</button><button class="icon-action" title={t('dictionaryDelete')} onclick={() => void removeDictionaryEntry(row)}>{t('dictionaryDelete')}</button></article>
             {:else}<p class="tree-empty">{t('dictionaryEmpty')}</p>{/each}
           </div>
+        </div>
+      </dialog>
+    </div>
+  {/if}
+  {#if translationOpen}
+    <div class="modal-backdrop">
+      <dialog open class="export-dialog translation-dialog" aria-labelledby="translation-title" onkeydown={(event) => { if (event.key === 'Escape' && !translationBusy) { translationOpen = false; translationApiKey = ''; } }}>
+        <div class="translation-heading"><h2 id="translation-title">{translationMode === 'selection' ? t('translateSelection') : t('translateDocument')}</h2><button class="toolbar-action" onclick={() => { translationOpen = false; translationApiKey = ''; }} disabled={translationBusy}>{t('cancel')}</button></div>
+        <p class="translation-disclosure">{translationProvider === 'libretranslate' ? t('translationLibreDisclosure') : `${t('translationDisclosure')} ${t('translationConnectionDisclosure')}`}</p>
+        <div class="translation-fields">
+          <label><span>{t('translationProvider')}</span><select bind:value={translationProvider} onchange={() => translationLanguages = []}><option value="google">Google Translate</option><option value="deepl">DeepL</option><option value="libretranslate">{t('translationLocalProvider')}</option></select></label>
+          <label><span>{t('translationApiKey')}{translationProvider === 'libretranslate' ? ` · ${t('translationOptional')}` : ''}</span>{#if translationProvider === 'libretranslate'}<input type="password" value={localTranslatorKeys[selectedLocalTranslatorId] ?? ''} oninput={(event) => localTranslatorKeys[selectedLocalTranslatorId] = event.currentTarget.value} autocomplete="off" />{:else}<input type="password" bind:value={translationApiKey} autocomplete="off" />{/if}</label>
+        {#if translationProvider === 'libretranslate'}
+          <label><span>{t('translationLocalConfig')}</span><select value={selectedLocalTranslatorId} onchange={(event) => selectLocalTranslator(event.currentTarget.value)}>{#each localTranslators as config (config.id)}<option value={config.id}>{config.name}</option>{/each}</select></label>
+          <div class="translation-fields"><label><span>{t('translationLocalName')}</span><input bind:value={localTranslatorName} maxlength="128" /></label><label><span>{t('translationModelLabel')}</span><input bind:value={localTranslatorModel} /></label><label><span>{t('translationTimeout')}</span><input type="number" min="1" max="600" bind:value={localTranslatorTimeout} /></label><label><span>{t('translationMaxTextBytes')}</span><input type="number" min="256" max="1000000" step="1024" bind:value={localTranslatorMaxText} /></label><label><span>{t('translationInterval')}</span><input type="number" min="0" max="60000" step="250" bind:value={localTranslatorDelay} /></label></div>
+          <label class="translation-url-field"><span>{t('translationLibreEndpoint')}</span><input type="text" bind:value={libreTranslateUrl} autocomplete="url" spellcheck="false" /></label>
+          <div class="translation-config-actions"><button class="toolbar-action" onclick={addLocalTranslator}>{t('translationAddConfig')}</button><button class="toolbar-action" onclick={saveLocalTranslator}>{t('translationSaveConfig')}</button></div>
+        {/if}
+          <label><span>{t('translationSourceLanguage')}</span><select bind:value={translationSourceLanguage}><option value="auto">{t('translationAutoDetect')}</option>{#if translationProvider === 'libretranslate' && translationLanguages.length}{#each translationLanguages as language (language.code)}<option value={language.code}>{language.name} ({language.code})</option>{/each}{:else}<option value="en">English</option><option value="ru">Русский</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="es">Español</option><option value="ja">日本語</option><option value="zh">中文</option><option value="ko">한국어</option>{/if}</select></label>
+          <label><span>{t('translationTargetLanguage')}</span><select bind:value={translationTargetLanguage}>{#if translationProvider === 'libretranslate' && translationLanguages.length}{#each translationLanguages as language (language.code)}<option value={language.code}>{language.name} ({language.code})</option>{/each}{:else}<option value="en">English</option><option value="ru">Русский</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="es">Español</option><option value="ja">日本語</option><option value="zh">中文</option><option value="ko">한국어</option>{/if}</select></label>
+          {#if translationMode === 'document'}
+            <label><span>{t('translationBlockSize')}</span><input type="number" min="256" max="10000" step="256" bind:value={translationBlockSize} /></label>
+            <label><span>{t('translationInterval')}</span><input type="number" min="0" max="60000" step="250" bind:value={translationInterval} /></label>
+          {/if}
+        </div>
+        {#if translationMode === 'selection'}
+          <label class="translation-text-label"><span>{t('translationSelectedText')}</span><textarea rows="4" readonly value={selectedText}></textarea></label>
+          <label class="translation-force"><input type="checkbox" bind:checked={translationForce} />{t('translationForceRetry')}</label>
+          {#if translationResult}<label class="translation-text-label"><span>{t('translationResult')}</span><textarea rows="6" readonly value={translationResult}></textarea></label>{/if}
+        {:else}
+          <p class="translation-source-path">{selectedDocumentPath}</p>
+          {#if translationJobs.length}<div class="translation-job-list" aria-label={t('translationJobs')}>
+            <strong>{t('translationJobs')}</strong>
+            {#each translationJobs as job (job.id)}
+              <div class="translation-job-row"><span>{job.source_path} · {job.completed_blocks}/{job.total_blocks} · {t(`translationStatus_${job.status}` as MessageKey)}</span><button class="toolbar-action" onclick={() => { translationProvider = job.provider; libreTranslateUrl = job.provider_url || libreTranslateUrl; void createAndStartFullTranslation(false, job.id); }} disabled={translationBusy || (job.provider !== 'libretranslate' && !translationApiKey.trim())}>{t('translationResume')}</button>{#if job.failed_blocks}<button class="toolbar-action" onclick={() => { translationProvider = job.provider; libreTranslateUrl = job.provider_url || libreTranslateUrl; void createAndStartFullTranslation(true, job.id); }} disabled={translationBusy || (job.provider !== 'libretranslate' && !translationApiKey.trim())}>{t('translationRetryFailed')}</button>{#each job.failed_block_ordinals as ordinal}<button class="toolbar-action" onclick={() => { translationProvider = job.provider; libreTranslateUrl = job.provider_url || libreTranslateUrl; void createAndStartFullTranslation(false, job.id, ordinal); }} disabled={translationBusy || (job.provider !== 'libretranslate' && !translationApiKey.trim())}>{t('translationRetryBlock').replace('{block}', String(ordinal + 1))}</button>{/each}{/if}</div>
+            {/each}
+          </div>{/if}
+        {/if}
+        {#if translationNotice}<p class="translation-notice" role="status">{translationNotice}</p>{/if}
+        {#if translationError}<p class="project-error" role="alert">{translationError}</p>{/if}
+        <div class="export-dialog-actions">
+          <button class="toolbar-action" onclick={() => void invoke('translate_cache_clear', { projectPath: projectSummary.path }).then(() => translationNotice = t('translationCacheCleared')).catch((error) => translationError = translationErrorText(error))}>{t('translationClearCache')}</button>
+          <button class="toolbar-action" onclick={() => void testTranslationConnection()} disabled={(translationProvider !== 'libretranslate' && !translationApiKey.trim()) || translationTesting || translationBusy}>{translationTesting ? t('loading') : t('translationTestConnection')}</button>
+          {#if translationBusy}
+            {#if translationMode === 'selection'}<button class="toolbar-action" onclick={() => void cancelSelectedTranslation()}>{t('translationCancel')}</button>{:else}<button class="toolbar-action" onclick={() => void stopTranslation('paused')}>{t('translationPause')}</button><button class="toolbar-action" onclick={() => void stopTranslation('cancelled')}>{t('translationCancel')}</button>{/if}
+          {:else if translationMode === 'selection'}
+            <button class="toolbar-action toolbar-action--primary" onclick={() => void startSelectedTranslation()} disabled={!selectedText.trim() || (translationProvider !== 'libretranslate' && !translationApiKey.trim())}>{t('translationStart')}</button>
+          {:else}
+            <button class="toolbar-action toolbar-action--primary" onclick={() => void createAndStartFullTranslation()} disabled={!selectedDocumentPath || (translationProvider !== 'libretranslate' && !translationApiKey.trim())}>{t('translationStart')}</button>
+          {/if}
         </div>
       </dialog>
     </div>

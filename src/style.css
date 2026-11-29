@@ -176,6 +176,23 @@ button { font: inherit; }
 .export-dialog { position: relative; inset: auto; display: flex; width: min(620px, 100%); max-height: min(760px, 100%); flex-direction: column; gap: 12px; margin: 0; padding: 22px; overflow: hidden; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 18px 60px #0004; }
 .export-dialog h2, .export-dialog h3 { margin: 0; }
 .export-dialog h2 { font-size: 17px; }
+.translation-dialog { width: min(720px, 100%); overflow: auto; }
+.translation-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.translation-heading h2 { margin: 0; }
+.translation-disclosure { margin: 0; padding: 9px 11px; color: var(--muted); background: color-mix(in srgb, var(--accent) 7%, var(--surface)); border: 1px solid var(--line); border-radius: 5px; font-size: 11px; line-height: 1.5; }
+.translation-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.translation-fields label, .translation-text-label { display: grid; min-width: 0; gap: 5px; color: var(--muted); font-size: 11px; }
+.translation-url-field { grid-column: 1 / -1; }
+.translation-fields input, .translation-fields select, .translation-text-label textarea { min-width: 0; padding: 8px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; font: inherit; }
+.translation-text-label textarea { width: 100%; resize: vertical; line-height: 1.45; }
+.translation-force { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; }
+.translation-source-path, .translation-notice { margin: 0; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.translation-job-list { display: grid; gap: 6px; max-height: 160px; overflow: auto; }
+.translation-job-list > strong { font-size: 11px; }
+.translation-job-row { display: flex; align-items: center; gap: 6px; padding: 6px; border: 1px solid var(--line); border-radius: 4px; font-size: 10px; }
+.translation-job-row span { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.translation-dialog .export-dialog-actions { flex-wrap: wrap; }
+.translation-config-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .export-dialog h3 { font-size: 12px; }
 .export-field { display: grid; gap: 5px; color: var(--muted); font-size: 11px; }
 .export-field input, .export-field select { min-width: 0; padding: 8px 9px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; font: inherit; }

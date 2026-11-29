@@ -41,3 +41,6 @@ jobs:
 
       - name: Build Rust workspace
         run: cargo build --workspace --locked
+
+      - name: Check Rust and installed npm license metadata
+        run: npm run check:licenses

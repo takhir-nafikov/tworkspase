@@ -139,6 +139,14 @@ pub fn import_project_document(
     ) {
         return Err(DocumentError::UnsupportedFormat);
     }
+    let limit = if matches!(source_extension.as_str(), "txt" | "md" | "markdown") {
+        MAX_TEXT_DOCUMENT_BYTES
+    } else {
+        MAX_BINARY_DOCUMENT_BYTES
+    };
+    if fs::metadata(&source).map_err(map_io)?.len() > limit {
+        return Err(DocumentError::TooLarge);
+    }
     let name = target_name.unwrap_or(source_name);
     validate_import_name(name, &source_extension)?;
     let target_dir = fs::canonicalize(root.join("originals")).map_err(map_io)?;

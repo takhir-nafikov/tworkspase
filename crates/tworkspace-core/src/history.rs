@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const DB_RELATIVE_PATH: &str = ".workspace/history.sqlite";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const MAX_COMMENT_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,11 +218,17 @@ fn migrate(connection: &mut Connection) -> Result<(), HistoryError> {
     if version > SCHEMA_VERSION {
         return Err(HistoryError::UnsupportedSchema);
     }
-    if version == 0 {
+    if version == 1 {
+        connection
+            .execute_batch(
+                "ALTER TABLE documents DROP COLUMN content_hash; PRAGMA user_version = 2;",
+            )
+            .map_err(|_| HistoryError::Io)?;
+    } else if version == 0 {
         connection
             .execute_batch(
                 "CREATE TABLE documents (\
-id TEXT PRIMARY KEY, relative_path TEXT NOT NULL UNIQUE, content_hash TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'present', created_unix_ms INTEGER NOT NULL, updated_unix_ms INTEGER NOT NULL);\
+id TEXT PRIMARY KEY, relative_path TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'present', created_unix_ms INTEGER NOT NULL, updated_unix_ms INTEGER NOT NULL);\
 CREATE TABLE document_versions (\
 sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE, parent_id TEXT REFERENCES document_versions(id), base_content TEXT, diff_json TEXT NOT NULL, content_hash TEXT NOT NULL, comment TEXT NOT NULL DEFAULT '', created_unix_ms INTEGER NOT NULL);\
 CREATE INDEX document_versions_document ON document_versions(document_id, sequence DESC);\
@@ -231,7 +237,7 @@ id TEXT PRIMARY KEY, source_document_id TEXT NOT NULL REFERENCES documents(id) O
 CREATE TABLE block_links (\
 id INTEGER PRIMARY KEY AUTOINCREMENT, link_id TEXT NOT NULL REFERENCES document_links(id) ON DELETE CASCADE, source_start INTEGER NOT NULL, source_end INTEGER NOT NULL, target_start INTEGER NOT NULL, target_end INTEGER NOT NULL, confidence REAL NOT NULL, origin TEXT NOT NULL, created_unix_ms INTEGER NOT NULL);\
 CREATE INDEX block_links_link ON block_links(link_id, source_start);\
-PRAGMA user_version = 1;",
+PRAGMA user_version = 2;",
             )
             .map_err(|_| HistoryError::Io)?;
     }
@@ -288,10 +294,6 @@ pub fn sync_documents(project_path: &Path) -> Result<Vec<DocumentRecord>, Histor
         }
     }
     for path in &present {
-        // Content hash is intentionally left empty on sync: reading every file
-        // on each history/link call cost O(files × bytes). Integrity checks use
-        // the per-version hash instead.
-        let hash = String::new();
         let existing_id: Option<String> = transaction
             .query_row(
                 "SELECT id FROM documents WHERE relative_path=?1",
@@ -303,15 +305,15 @@ pub fn sync_documents(project_path: &Path) -> Result<Vec<DocumentRecord>, Histor
         if let Some(id) = existing_id {
             transaction
                 .execute(
-                    "UPDATE documents SET status='present', content_hash=?2, updated_unix_ms=?3 WHERE id=?1",
-                    params![id, hash, now],
+                    "UPDATE documents SET status='present', updated_unix_ms=?2 WHERE id=?1",
+                    params![id, now],
                 )
                 .map_err(|_| HistoryError::Io)?;
         } else {
             transaction
                 .execute(
-                    "INSERT INTO documents(id, relative_path, content_hash, status, created_unix_ms, updated_unix_ms) VALUES (?1, ?2, ?3, 'present', ?4, ?4)",
-                    params![Uuid::new_v4().to_string(), path, hash, now],
+                    "INSERT INTO documents(id, relative_path, status, created_unix_ms, updated_unix_ms) VALUES (?1, ?2, 'present', ?3, ?3)",
+                    params![Uuid::new_v4().to_string(), path, now],
                 )
                 .map_err(|_| HistoryError::Io)?;
         }
@@ -1176,6 +1178,33 @@ mod tests {
         assert!(document_links(&project.project, "translations/source.md")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn migrates_v1_documents_table_and_keeps_ids() {
+        let project = TempProject::new();
+        project.write("translations/a.md", "x\n");
+        let database = project.project.join(".workspace/history.sqlite");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE documents (id TEXT PRIMARY KEY, relative_path TEXT NOT NULL UNIQUE, content_hash TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'present', created_unix_ms INTEGER NOT NULL, updated_unix_ms INTEGER NOT NULL);\
+INSERT INTO documents(id, relative_path, status, created_unix_ms, updated_unix_ms) VALUES ('old-id', 'translations/a.md', 'present', 1, 1);\
+PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        drop(connection);
+        let documents = sync_documents(&project.project).unwrap();
+        assert_eq!(documents[0].id, "old-id");
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        let has_hash: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('documents') WHERE name='content_hash'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_hash, 0);
     }
 
     #[test]

@@ -34,7 +34,7 @@ npm run tauri dev
 ```sh
 npm test          # Vitest
 npm run test:e2e  # Playwright Chromium
-cargo audit       # RustSec-предупреждения
+cargo audit       # RustSec; исключения описаны в docs/dependency-audit.md
 powershell -File scripts/smoke-native.ps1  # release smoke + память
 ```
 

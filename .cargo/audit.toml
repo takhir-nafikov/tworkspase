@@ -1,0 +1,16 @@
+[advisories]
+# Reviewed 2026-12-04. These are known upstream/transitive issues with no
+# compatible fix in the current Tauri/keyring stack. Re-check on upgrades.
+ignore = [
+  # chrono is an optional serde_with dependency recorded in Cargo.lock but not
+  # present in the resolved dependency graph for this workspace.
+  "RUSTSEC-2026-0543",
+  # proc-macro-error comes through gtk3-macros/glib-macros on Linux.
+  "RUSTSEC-2024-0370",
+  # zbus_names/zvariant come through keyring's Linux Secret Service store (zbus 5).
+  "RUSTSEC-2026-0371",
+  "RUSTSEC-2026-0370",
+  "RUSTSEC-2026-0372",
+  # glib 0.18 is pulled by Tauri's GTK3 stack; the fix requires glib >= 0.20.
+  "RUSTSEC-2024-0429",
+]

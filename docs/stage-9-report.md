@@ -29,7 +29,7 @@
 - `npm run build` — успешно; Vite предупреждает о чанках > 500 КБ.
 - `npm run check:licenses` — успешно: 569 Cargo-пакетов и 112 npm-пакетов; MPL-2.0 baseline-предупреждения остаются.
 - `npm audit --omit=dev` — 0 уязвимостей.
-- `cargo audit` — уязвимостей не найдено; остались предупреждения об unmaintained `chrono`, `proc-macro-error`, `zbus_names`/`zvariant` и unsound `glib` в Linux-графе Tauri, плюс yanked `sha2`/`pin-project-lite` были обновлены до `0.11.3`/`0.2.19`.
+- `cargo audit` — уязвимостей нет. Upstream-предупреждения об unmaintained `chrono`, `proc-macro-error`, `zbus_names`/`zvariant` и unsound `glib` зафиксированы с причинами в `.cargo/audit.toml` и [`dependency-audit.md`](dependency-audit.md); yanked `sha2`/`pin-project-lite` обновлены до `0.11.3`/`0.2.19`.
 - `scripts/smoke-native.ps1` добавлен для запуска release-бинарника и снятия памяти без ручного участия.
 - `npx tauri build --no-bundle` — release-бинарник Windows собран.
 - `npx tauri build` — Windows MSI и NSIS собраны:

@@ -30,7 +30,7 @@
   let dictionaryOpen = $state(false);
   let translationOpen = $state(false);
   let translationMode = $state<'selection' | 'document'>('selection');
-  let translationProvider = $state<'google' | 'deepl' | 'libretranslate'>('google');
+  let translationProvider = $state<'google' | 'deepl' | 'libretranslate' | 'ai'>('google');
   let libreTranslateUrl = $state('http://127.0.0.1:5000');
   let persistedLibreTranslateUrl = $state('http://127.0.0.1:5000');
   type LocalTranslatorConfig = { id: string; name: string; base_url: string; model_label: string; timeout_seconds: number; max_text_bytes: number; request_delay_ms: number };
@@ -52,6 +52,27 @@
   let translationTaskId = $state('');
   let translationBusy = $state(false);
   let translationTesting = $state(false);
+  let aiSettingsOpen = $state(false);
+  let aiProviders = $state<AiProviderConfig[]>([]);
+  let aiPrompts = $state<AiPromptTemplate[]>([]);
+  let selectedAiProviderId = $state('');
+  let aiDraft = $state<AiProviderConfig>(defaultAiProvider('openai'));
+  let aiApiKey = $state('');
+  let aiKeyPersist = $state(true);
+  let aiKeyStatus = $state<AiKeyStatus>('missing');
+  let aiModels = $state<string[]>([]);
+  let aiTesting = $state(false);
+  let aiSettingsError = $state('');
+  let aiSettingsNotice = $state('');
+  let selectedAiPromptId = $state('');
+  let aiPromptDraft = $state<AiPromptTemplate>(defaultAiPrompt());
+  let aiPromptError = $state('');
+  let aiPromptNotice = $state('');
+  let aiIncludeContext = $state(false);
+  let aiTaskId = $state('');
+  let aiContextMenu = $state<{ x: number; y: number; text: string; previous: string; next: string } | null>(null);
+  let projectReaderFontSize = $state<number | null>(null);
+  let unlistenAi: UnlistenFn | undefined;
   let translationLanguages = $state<Array<{ code: string; name: string }>>([]);
   let translationBlockSize = $state(4000);
   let translationInterval = $state(1000);
@@ -73,6 +94,8 @@
   let dictionaryNotice = $state('');
   let dictionaryImportIssues = $state<Array<{ row: number; code: string; message: string; existing_entry_id: number | null }>>([]);
   let selectedText = $state('');
+  let selectedPreviousParagraph = $state('');
+  let selectedNextParagraph = $state('');
   let selectedDocumentPath = $state('');
   let dictionaryHighlightEntries: DictionaryEntry[] = [];
   let dictionarySourceLanguages = $derived([...new Set(dictionaryHighlightEntries.map((entry) => entry.source_language))].sort());
@@ -95,7 +118,16 @@
   let unlistenTranslation: UnlistenFn | undefined;
 
   type ProjectSummary = { path: string; manifest: { schema_version: number; name: string } };
-  type GlobalSettings = { schema_version: number; locale: Locale; theme: 'system' | 'light' | 'dark'; recent_projects: string[]; libretranslate_url: string; local_translators?: LocalTranslatorConfig[] };
+  type AiProviderKind = 'openai' | 'ollama' | 'compatible';
+  type AiProviderConfig = { id: string; name: string; kind: AiProviderKind; base_url: string; model: string; use_dictionary: boolean; streaming: boolean; timeout_seconds: number };
+  type AiPromptCategory = 'translation' | 'proofreading' | 'other';
+  type AiPromptTemplate = { id: string; name: string; instruction: string; category: AiPromptCategory; use_dictionary: boolean; include_context: boolean; show_in_context_menu: boolean };
+  type AiConnectionResult = { models: string[]; models_supported: boolean };
+  type AiKeyStatus = 'stored' | 'session' | 'missing';
+  type AiKeySaveResult = { persisted: boolean; fallback_reason: string | null };
+  type AiEvent = { task_id: string; status: string; delta: string | null; text: string | null; error_code: string | null; retry_after_seconds: number | null; cached: boolean };
+  type GlobalSettings = { schema_version: number; locale: Locale; theme: 'system' | 'light' | 'dark'; recent_projects: string[]; libretranslate_url: string; local_translators?: LocalTranslatorConfig[]; ai_providers?: AiProviderConfig[] };
+  type ProjectSettings = { schema_version: number; reader_font_size_px: number | null; ai_prompts?: AiPromptTemplate[] };
   type ProjectEntry = { relative_path: string; name: string; directory: boolean };
   type RecoveryDraft = { relative_path: string; content: string; saved_unix_ms: number };
   type WorkspaceSession = { schema_version: number; layout: Record<string, unknown> | null };
@@ -107,6 +139,32 @@
   type TranslationEvent = { task_id: string; job_id: string | null; status: string; translated_text: string | null; error_code: string | null; retry_after_seconds: number | null; completed_blocks: number | null; total_blocks: number | null; output_path: string | null };
   let dictionaryRows = $derived(dictionaryScope === 'all' ? globalDictionaryEntries : dictionaryEntries.map((entry) => ({ project_path: projectSummary?.path ?? '', project_name: projectSummary?.manifest.name ?? '', entry })));
   function emptyDictionaryEntry(expression = ''): DictionaryEntry { return { id: null, expression, translation: '', additional_values: [], source_language: 'en', target_language: 'ru', context: '', source_document: '', source_chapter: '', note: '', tags: ['name'], created_unix_ms: 0, modified_unix_ms: 0 }; }
+  function defaultAiProvider(kind: AiProviderKind = 'openai'): AiProviderConfig {
+    const base_url = kind === 'openai' ? 'https://api.openai.com/v1' : kind === 'ollama' ? 'http://127.0.0.1:11434' : 'http://127.0.0.1:1234/v1';
+    const name = kind === 'openai' ? 'OpenAI' : kind === 'ollama' ? 'Ollama' : 'Compatible';
+    return { id: `ai-${crypto.randomUUID()}`, name, kind, base_url, model: '', use_dictionary: true, streaming: true, timeout_seconds: 120 };
+  }
+  function defaultAiPrompt(): AiPromptTemplate {
+    return { id: `prompt-${crypto.randomUUID()}`, name: 'Translation', instruction: 'Translate the following text into {{target_language}}.\n\n{{selected_text}}', category: 'translation', use_dictionary: true, include_context: false, show_in_context_menu: true };
+  }
+  function aiProviderKindName(kind: AiProviderKind) { return kind === 'openai' ? 'OpenAI' : kind === 'ollama' ? 'Ollama' : 'Compatible'; }
+  function aiPromptCategories(): Array<{ value: AiPromptCategory; label: string }> { return [{ value: 'translation', label: t('aiPromptTranslation') }, { value: 'proofreading', label: t('aiPromptProofreading') }, { value: 'other', label: t('aiPromptOther') }]; }
+  function aiKeyStatusText(status: AiKeyStatus) { return status === 'stored' ? t('aiKeyStored') : status === 'session' ? t('aiKeySession') : t('aiKeyMissing'); }
+  function aiErrorText(error: unknown) {
+    const code = String(error).split(':')[0];
+    if (code === 'ai_auth_error') return t('aiErrorAuth');
+    if (code === 'ai_quota') return t('aiErrorQuota');
+    if (code === 'ai_network_error') return t('aiErrorNetwork');
+    if (code === 'ai_provider_error') return t('aiErrorProvider');
+    if (code === 'ai_model_or_endpoint_not_found') return t('aiErrorModel');
+    if (code === 'ai_invalid_config' || code === 'ai_invalid_endpoint' || code === 'ai_invalid_request') return t('aiErrorInvalidConfig');
+    if (code.startsWith('ai_prompt_')) return t('aiErrorPrompt');
+    if (code === 'ai_key_too_long' || code === 'keychain_unavailable') return t('aiErrorKey');
+    if (code === 'ai_empty_response') return t('aiErrorEmpty');
+    return t('aiErrorGeneric');
+  }
+  function activeAiProvider() { return aiProviders.find((provider) => provider.id === selectedAiProviderId) ?? aiProviders[0]; }
+  function activeAiPrompt() { return aiPrompts.find((prompt) => prompt.id === selectedAiPromptId) ?? aiPrompts.find((prompt) => prompt.category === 'translation'); }
   const dictionaryHighlightPlugin = ViewPlugin.fromClass(class {
     decorations: DecorationSet = Decoration.none;
     morphologyMatches: DictionaryTextMatch[] = [];
@@ -208,6 +266,17 @@
     return t('translationError');
   }
 
+  function chooseTranslationProvider(value: string) {
+    if (value !== 'google' && value !== 'deepl' && value !== 'libretranslate' && value !== 'ai') return;
+    translationProvider = value;
+    translationLanguages = [];
+    if (value === 'ai') {
+      if (!selectedAiProviderId && aiProviders.length) selectedAiProviderId = aiProviders[0].id;
+      if (!selectedAiPromptId) selectedAiPromptId = aiPrompts.find((prompt) => prompt.category === 'translation')?.id ?? '';
+      void loadAiKeyStatus();
+    }
+  }
+
   function openTranslation(mode: 'selection' | 'document') {
     translationMode = mode;
     if (mode === 'document') selectedDocumentPath = String(dockviewApi?.activePanel?.api.getParameters().relativePath ?? '');
@@ -237,6 +306,7 @@
   function activeLocalConfig() { return localTranslators.find((config) => config.id === selectedLocalTranslatorId); }
 
   async function startSelectedTranslation() {
+    if (translationProvider === 'ai') return startAiTranslation();
     if (!projectSummary || !selectedText.trim() || (translationProvider !== 'libretranslate' && !translationApiKey.trim())) return;
     translationError = '';
     translationNotice = '';
@@ -252,6 +322,7 @@
   }
 
   async function createAndStartFullTranslation(retryFailed = false, jobId?: string, retryOrdinal?: number) {
+    if (translationProvider === 'ai') return;
     const selectedJob = jobId ? translationJobs.find((item) => item.id === jobId) : undefined;
     const effectiveProvider = selectedJob?.provider ?? translationProvider;
     const effectiveEndpoint = selectedJob?.provider_url ?? libreTranslateUrl;
@@ -297,6 +368,15 @@
   }
 
   async function cancelSelectedTranslation() {
+    if (translationProvider === 'ai') {
+      if (!aiTaskId) return;
+      try { await invoke('cancel_ai_translation', { taskId: aiTaskId }); }
+      catch (error) { translationError = aiErrorText(error); }
+      translationBusy = false;
+      aiTaskId = '';
+      translationNotice = t('translationCancelled');
+      return;
+    }
     if (!translationTaskId) return;
     try { await invoke('cancel_translation_task', { taskId: translationTaskId }); }
     catch (error) { translationError = translationErrorText(error); }
@@ -305,6 +385,24 @@
   }
 
   async function testTranslationConnection() {
+    if (translationProvider === 'ai') {
+      const provider = activeAiProvider();
+      if (!provider) { translationError = t('aiNoProviders'); return; }
+      translationTesting = true;
+      translationError = '';
+      translationNotice = '';
+      try {
+        const result = await invoke<AiConnectionResult>('ai_test_connection', { config: provider, apiKey: '' });
+        if (result.models.length && !provider.model.trim()) {
+          const updated = { ...provider, model: result.models[0] };
+          aiProviders = aiProviders.map((item) => item.id === updated.id ? updated : item);
+          void persistSettings();
+        }
+        translationNotice = result.models_supported ? `${t('aiConnectionOk')} · ${result.models.join(', ')}` : `${t('aiConnectionOk')} · ${t('aiModelsUnsupported')}`;
+      } catch (error) { translationError = aiErrorText(error); }
+      finally { translationTesting = false; }
+      return;
+    }
     if (translationProvider !== 'libretranslate' && !translationApiKey.trim()) return;
     translationTesting = true;
     translationError = '';
@@ -748,8 +846,18 @@
               if (update.docChanged && this.editable) this.onDocumentChanged();
               if (update.selectionSet) {
                 this.saveViewState();
+                aiContextMenu = null;
                 const { from, to } = update.state.selection.main;
                 selectedText = from < to ? update.state.doc.sliceString(from, to) : '';
+                if (from < to) {
+                  const before = update.state.doc.sliceString(Math.max(0, from - 4000), from);
+                  const after = update.state.doc.sliceString(to, Math.min(update.state.doc.length, to + 4000));
+                  selectedPreviousParagraph = (before.split(/\n\s*\n/).pop() ?? '').trim().slice(-2000);
+                  selectedNextParagraph = (after.split(/\n\s*\n/)[0] ?? '').trim().slice(0, 2000);
+                } else {
+                  selectedPreviousParagraph = '';
+                  selectedNextParagraph = '';
+                }
                 selectedDocumentPath = this.path ?? '';
               }
             }),
@@ -766,6 +874,23 @@
                   return true;
                 }
                 return false;
+              },
+              contextmenu: (event, view) => {
+                const { from, to } = view.state.selection.main;
+                if (from >= to) return false;
+                const text = view.state.doc.sliceString(from, to);
+                if (!text.trim()) return false;
+                const before = view.state.doc.sliceString(Math.max(0, from - 4000), from);
+                const after = view.state.doc.sliceString(to, Math.min(view.state.doc.length, to + 4000));
+                aiContextMenu = {
+                  x: event.clientX,
+                  y: event.clientY,
+                  text,
+                  previous: (before.split(/\n\s*\n/).pop() ?? '').trim().slice(-2000),
+                  next: (after.split(/\n\s*\n/)[0] ?? '').trim().slice(0, 2000),
+                };
+                event.preventDefault();
+                return true;
               },
             }),
           ],
@@ -960,10 +1085,18 @@
     dockviewApi?.updateOptions({ theme: dockviewTheme() });
   }
 
+  function globalSettings(): GlobalSettings {
+    return { schema_version: 1, locale, theme: themeMode, recent_projects: recentProjects.slice(0, 10), libretranslate_url: persistedLibreTranslateUrl, local_translators: localTranslators, ai_providers: aiProviders };
+  }
+
   async function persistSettings() {
-    const settings: GlobalSettings = { schema_version: 1, locale, theme: themeMode, recent_projects: recentProjects.slice(0, 10), libretranslate_url: persistedLibreTranslateUrl, local_translators: localTranslators };
+    const settings = globalSettings();
     try { await invoke('set_global_settings', { settings }); }
     catch { localStorage.setItem('tworkspace-global-settings', JSON.stringify(settings)); }
+  }
+
+  async function persistAiSettings() {
+    await invoke('set_global_settings', { settings: globalSettings() });
   }
 
   function isValidLibreTranslateUrl(value: string) {
@@ -1018,6 +1151,246 @@
     selectLocalTranslator(config.id);
   }
 
+  async function persistProjectSettings() {
+    if (!projectSummary) return;
+    const settings: ProjectSettings = { schema_version: 1, reader_font_size_px: projectReaderFontSize, ai_prompts: aiPrompts };
+    await invoke('set_project_settings', { projectPath: projectSummary.path, settings });
+  }
+
+  async function loadProjectSettings() {
+    if (!projectSummary) return;
+    try {
+      const settings = await invoke<ProjectSettings>('get_project_settings', { projectPath: projectSummary.path });
+      projectReaderFontSize = settings.reader_font_size_px ?? null;
+      aiPrompts = settings.ai_prompts ?? [];
+      if (aiPrompts.length) selectAiPrompt(aiPrompts[0].id);
+      else { selectedAiPromptId = ''; aiPromptDraft = defaultAiPrompt(); }
+    } catch {
+      aiPrompts = [];
+      projectReaderFontSize = null;
+    }
+  }
+
+  function openAiSettings() {
+    aiSettingsError = '';
+    aiSettingsNotice = '';
+    aiSettingsOpen = true;
+    const providerId = aiProviders.some((provider) => provider.id === selectedAiProviderId) ? selectedAiProviderId : aiProviders[0]?.id;
+    if (providerId) selectAiProvider(providerId);
+    else { selectedAiProviderId = ''; aiDraft = defaultAiProvider('openai'); aiKeyStatus = 'missing'; }
+    const promptId = aiPrompts.some((prompt) => prompt.id === selectedAiPromptId) ? selectedAiPromptId : aiPrompts[0]?.id;
+    if (promptId) selectAiPrompt(promptId);
+    else { selectedAiPromptId = ''; aiPromptDraft = defaultAiPrompt(); }
+  }
+
+  function changeAiKind(kind: AiProviderKind) {
+    const previous = defaultAiProvider(aiDraft.kind);
+    const next = defaultAiProvider(kind);
+    aiDraft = {
+      ...aiDraft,
+      kind,
+      base_url: !aiDraft.base_url.trim() || aiDraft.base_url === previous.base_url ? next.base_url : aiDraft.base_url,
+      name: !aiDraft.name.trim() || aiDraft.name === previous.name ? next.name : aiDraft.name,
+    };
+    aiModels = [];
+  }
+
+  function selectAiProvider(id: string) {
+    const provider = aiProviders.find((item) => item.id === id);
+    if (!provider) return;
+    selectedAiProviderId = id;
+    aiDraft = { ...provider };
+    aiApiKey = '';
+    aiModels = [];
+    aiSettingsError = '';
+    void loadAiKeyStatus();
+  }
+
+  async function loadAiKeyStatus(configId = selectedAiProviderId || aiDraft.id) {
+    if (!configId) { aiKeyStatus = 'missing'; return; }
+    try { aiKeyStatus = await invoke<AiKeyStatus>('ai_key_status', { configId }); }
+    catch { aiKeyStatus = 'missing'; }
+  }
+
+  function addAiProvider() {
+    const provider = defaultAiProvider('openai');
+    aiProviders = [...aiProviders, provider];
+    selectAiProvider(provider.id);
+  }
+
+  async function saveAiProvider() {
+    const base_url = aiDraft.base_url.trim();
+    aiSettingsNotice = '';
+    if (!isValidLibreTranslateUrl(base_url)) { aiSettingsError = t('aiErrorInvalidConfig'); return; }
+    const name = aiDraft.name.trim() || aiProviderKindName(aiDraft.kind);
+    const config: AiProviderConfig = {
+      ...aiDraft,
+      name,
+      base_url,
+      model: aiDraft.model.trim(),
+      timeout_seconds: Math.max(1, Math.min(600, Number(aiDraft.timeout_seconds) || 120)),
+    };
+    aiProviders = aiProviders.some((item) => item.id === config.id)
+      ? aiProviders.map((item) => item.id === config.id ? config : item)
+      : [...aiProviders, config];
+    selectedAiProviderId = config.id;
+    aiDraft = { ...config };
+    aiSettingsError = '';
+    try { await persistAiSettings(); }
+    catch (error) { aiSettingsError = aiErrorText(error); return; }
+    if (aiApiKey.trim()) await saveAiKey();
+    if (!aiSettingsError && !aiSettingsNotice) aiSettingsNotice = t('aiProviderSaved');
+  }
+
+  async function deleteAiProvider() {
+    if (!aiDraft.id) return;
+    const id = aiDraft.id;
+    aiProviders = aiProviders.filter((item) => item.id !== id);
+    if (aiProviders.length) selectAiProvider(aiProviders[0].id);
+    else { selectedAiProviderId = ''; aiDraft = defaultAiProvider('openai'); aiKeyStatus = 'missing'; }
+    try { await persistAiSettings(); }
+    catch (error) { aiSettingsError = aiErrorText(error); return; }
+    try { await invoke('ai_key_delete', { configId: id }); } catch { /* key may already be absent */ }
+    aiSettingsNotice = t('aiProviderDeleted');
+  }
+
+  async function saveAiKey() {
+    if (!aiDraft.id || !aiApiKey.trim()) return;
+    aiSettingsError = '';
+    try {
+      const result = await invoke<AiKeySaveResult>('ai_key_set', { configId: aiDraft.id, key: aiApiKey.trim(), persist: aiKeyPersist });
+      aiApiKey = '';
+      await loadAiKeyStatus();
+      if (!result.persisted && result.fallback_reason) aiSettingsNotice = t('aiKeyFallback');
+      else aiSettingsNotice = t('aiKeySave');
+    } catch (error) { aiSettingsError = aiErrorText(error); }
+  }
+
+  async function deleteAiKey() {
+    if (!aiDraft.id) return;
+    try { await invoke('ai_key_delete', { configId: aiDraft.id }); await loadAiKeyStatus(); }
+    catch (error) { aiSettingsError = aiErrorText(error); }
+  }
+
+  async function testAiConnection() {
+    aiTesting = true;
+    aiSettingsError = '';
+    aiSettingsNotice = '';
+    try {
+      const result = await invoke<AiConnectionResult>('ai_test_connection', { config: aiDraft, apiKey: aiApiKey.trim() });
+      aiModels = result.models;
+      if (result.models.length && !aiDraft.model.trim()) aiDraft = { ...aiDraft, model: result.models[0] };
+      aiSettingsNotice = result.models_supported ? `${t('aiConnectionOk')} · ${result.models.join(', ')}` : `${t('aiConnectionOk')} · ${t('aiModelsUnsupported')}`;
+    } catch (error) { aiSettingsError = aiErrorText(error); }
+    finally { aiTesting = false; }
+  }
+
+  function selectAiPrompt(id: string) {
+    const prompt = aiPrompts.find((item) => item.id === id);
+    if (!prompt) return;
+    selectedAiPromptId = id;
+    aiPromptDraft = { ...prompt };
+    aiPromptError = '';
+    if (!prompt.include_context) aiIncludeContext = false;
+  }
+
+  function addAiPrompt() {
+    const prompt = defaultAiPrompt();
+    aiPrompts = [...aiPrompts, prompt];
+    selectAiPrompt(prompt.id);
+  }
+
+  function aiPromptErrorText(error: unknown) {
+    const text = String(error);
+    const unknown = text.match(/^ai_prompt_unknown_variable:(.+)$/);
+    if (unknown) return t('aiPromptUnknownVariable').replace('{name}', unknown[1]);
+    if (text.includes('ai_prompt_missing_selected_text')) return t('aiPromptMissingSelectedText');
+    return aiErrorText(error);
+  }
+
+  async function saveAiPrompt() {
+    const prompt: AiPromptTemplate = {
+      ...aiPromptDraft,
+      name: aiPromptDraft.name.trim() || t('aiPromptTranslation'),
+      instruction: aiPromptDraft.instruction.trim(),
+    };
+    aiPromptError = '';
+    aiPromptNotice = '';
+    try {
+      await invoke('ai_validate_prompt', { prompt });
+      aiPrompts = aiPrompts.some((item) => item.id === prompt.id)
+        ? aiPrompts.map((item) => item.id === prompt.id ? prompt : item)
+        : [...aiPrompts, prompt];
+      selectedAiPromptId = prompt.id;
+      aiPromptDraft = { ...prompt };
+      await persistProjectSettings();
+      aiPromptNotice = t('aiPromptSaved');
+    } catch (error) { aiPromptError = aiPromptErrorText(error); }
+  }
+
+  async function deleteAiPrompt() {
+    if (!aiPromptDraft.id) return;
+    aiPromptError = '';
+    aiPrompts = aiPrompts.filter((item) => item.id !== aiPromptDraft.id);
+    if (aiPrompts.length) selectAiPrompt(aiPrompts[0].id);
+    else { selectedAiPromptId = ''; aiPromptDraft = defaultAiPrompt(); }
+    try {
+      await persistProjectSettings();
+      aiPromptNotice = t('aiPromptDeleted');
+    } catch (error) { aiPromptError = aiErrorText(error); }
+  }
+
+  function openAiTranslation(promptId?: string) {
+    if (!selectedText.trim()) return;
+    openTranslation('selection');
+    translationProvider = 'ai';
+    aiIncludeContext = false;
+    translationResult = '';
+    const prompt = promptId ? aiPrompts.find((item) => item.id === promptId) : undefined;
+    selectedAiPromptId = prompt?.id ?? aiPrompts.find((item) => item.category === 'translation')?.id ?? '';
+    if (!activeAiProvider() && aiProviders.length) selectedAiProviderId = aiProviders[0].id;
+    void loadAiKeyStatus(activeAiProvider()?.id ?? '');
+    translationOpen = true;
+  }
+
+  function openAiTranslationFromMenu(promptId?: string) {
+    if (aiContextMenu) {
+      selectedText = aiContextMenu.text;
+      selectedPreviousParagraph = aiContextMenu.previous;
+      selectedNextParagraph = aiContextMenu.next;
+    }
+    aiContextMenu = null;
+    openAiTranslation(promptId);
+  }
+
+  async function startAiTranslation() {
+    const provider = activeAiProvider();
+    const prompt = activeAiPrompt();
+    if (!projectSummary || !provider || !prompt || !selectedText.trim()) return;
+    translationError = '';
+    translationNotice = '';
+    translationResult = '';
+    translationBusy = true;
+    aiTaskId = `ai-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    try {
+      await invoke('start_ai_translation', {
+        projectPath: projectSummary.path,
+        taskId: aiTaskId,
+        options: {
+          configId: provider.id,
+          promptId: prompt.id,
+          sourceLanguage: translationSourceLanguage,
+          targetLanguage: translationTargetLanguage,
+          text: selectedText,
+          includeContext: aiIncludeContext,
+          previousParagraph: aiIncludeContext ? selectedPreviousParagraph : '',
+          nextParagraph: aiIncludeContext ? selectedNextParagraph : '',
+          force: translationForce,
+        },
+      });
+    } catch (error) { translationBusy = false; translationError = aiErrorText(error); }
+  }
+
   async function loadSettings() {
     try {
       const settings = await invoke<GlobalSettings>('get_global_settings');
@@ -1027,6 +1400,10 @@
       if (Array.isArray(settings.local_translators) && settings.local_translators.length) {
         localTranslators = settings.local_translators;
         selectLocalTranslator(settings.local_translators[0].id);
+      }
+      if (Array.isArray(settings.ai_providers)) {
+        aiProviders = settings.ai_providers;
+        if (aiProviders.length) selectedAiProviderId = aiProviders[0].id;
       }
       if (typeof settings.libretranslate_url === 'string' && isValidLibreTranslateUrl(settings.libretranslate_url)) {
         libreTranslateUrl = settings.libretranslate_url;
@@ -1041,6 +1418,10 @@
         if (Array.isArray(settings.local_translators) && settings.local_translators.length) {
           localTranslators = settings.local_translators;
           selectLocalTranslator(settings.local_translators[0].id);
+        }
+        if (Array.isArray(settings.ai_providers)) {
+          aiProviders = settings.ai_providers;
+          if (aiProviders.length) selectedAiProviderId = aiProviders[0].id;
         }
         if (typeof settings.libretranslate_url === 'string' && isValidLibreTranslateUrl(settings.libretranslate_url)) {
           libreTranslateUrl = settings.libretranslate_url;
@@ -1385,6 +1766,7 @@
   async function enterProject(summary: ProjectSummary) {
     projectSummary = summary;
     await loadSettings();
+    await loadProjectSettings();
     await refreshProjectTree();
     await refreshDictionaryHighlights().catch(() => { dictionaryHighlightEntries = []; });
     const session = await invoke<WorkspaceSession>('get_workspace_session', { projectPath: summary.path }).catch(() => null);
@@ -1480,12 +1862,32 @@
         void refreshTranslationJobs();
       }
     }).then((unlisten) => { if (disposed) unlisten(); else unlistenTranslation = unlisten; });
+    void listen<AiEvent>('ai-task', (event) => {
+      const payload = event.payload;
+      if (payload.task_id !== aiTaskId) return;
+      if (payload.status === 'chunk' && payload.delta) {
+        translationResult += payload.delta;
+      }
+      if (payload.status === 'complete') {
+        translationBusy = false;
+        if (payload.text !== null) translationResult = payload.text;
+        translationNotice = payload.cached ? t('aiCached') : '';
+        aiTaskId = '';
+      }
+      if (payload.status === 'failed') {
+        translationBusy = false;
+        translationError = payload.error_code ? aiErrorText(payload.error_code) : t('aiErrorGeneric');
+        if (payload.retry_after_seconds !== null) translationError = t('translationRetryAfter').replace('{seconds}', String(payload.retry_after_seconds));
+        aiTaskId = '';
+      }
+    }).then((unlisten) => { if (disposed) unlisten(); else unlistenAi = unlisten; });
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const onThemeChange = () => { if (themeMode === 'system') applyTheme(); };
     media.addEventListener('change', onThemeChange);
     return () => {
       disposed = true;
       unlistenTranslation?.();
+      unlistenAi?.();
       media.removeEventListener('change', onThemeChange);
       if (treeRefreshTimer) clearInterval(treeRefreshTimer);
       if (sessionSaveTimer) clearTimeout(sessionSaveTimer);
@@ -1496,6 +1898,7 @@
 </script>
 
 <svelte:head><title>T Workspace</title></svelte:head>
+<svelte:window onclick={() => aiContextMenu = null} onkeydown={(event) => { if (event.key === 'Escape') aiContextMenu = null; }} />
 
 <div class="app-shell">
   <header class="topbar">
@@ -1535,7 +1938,7 @@
         <div class="rail-footer"><span class="status-dot"></span> {t('localPrototype')}</div>
       </aside>
       <section class="work-area" aria-label={t('workspace')}>
-        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={() => void openDictionary(selectedText)}>{t('dictionaryAddSelection')}</button><button class="toolbar-action" onclick={() => openTranslation('selection')} disabled={!selectedText.trim()}>{t('translateSelection')}</button><button class="toolbar-action" onclick={() => openTranslation('document')} disabled={!/\.(md|markdown|txt)$/i.test(selectedDocumentPath)}>{t('translateDocument')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
+        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={() => void openDictionary(selectedText)}>{t('dictionaryAddSelection')}</button><button class="toolbar-action" onclick={() => openTranslation('selection')} disabled={!selectedText.trim()}>{t('translateSelection')}</button><button class="toolbar-action" onclick={() => openAiTranslation()} disabled={!selectedText.trim() || !aiProviders.length}>{t('aiTranslate')}</button><button class="toolbar-action" onclick={openAiSettings}>{t('aiOpenSettings')}</button><button class="toolbar-action" onclick={() => openTranslation('document')} disabled={!/\.(md|markdown|txt)$/i.test(selectedDocumentPath)}>{t('translateDocument')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
         <div class="dock-host" bind:this={dockHost}></div>
         <footer class="statusbar"><span class="saved-indicator"><span class="status-dot"></span>{documentStatus || t('sessionAutosaved')}</span><span>{t('stage')}</span></footer>
       </section>
@@ -1576,10 +1979,17 @@
     <div class="modal-backdrop">
       <dialog open class="export-dialog translation-dialog" aria-labelledby="translation-title" onkeydown={(event) => { if (event.key === 'Escape' && !translationBusy) { translationOpen = false; translationApiKey = ''; } }}>
         <div class="translation-heading"><h2 id="translation-title">{translationMode === 'selection' ? t('translateSelection') : t('translateDocument')}</h2><button class="toolbar-action" onclick={() => { translationOpen = false; translationApiKey = ''; }} disabled={translationBusy}>{t('cancel')}</button></div>
-        <p class="translation-disclosure">{translationProvider === 'libretranslate' ? t('translationLibreDisclosure') : `${t('translationDisclosure')} ${t('translationConnectionDisclosure')}`}</p>
+        <p class="translation-disclosure">{translationProvider === 'libretranslate' ? t('translationLibreDisclosure') : translationProvider === 'ai' ? t('aiDisclosure') : `${t('translationDisclosure')} ${t('translationConnectionDisclosure')}`}</p>
         <div class="translation-fields">
-          <label><span>{t('translationProvider')}</span><select bind:value={translationProvider} onchange={() => translationLanguages = []}><option value="google">Google Translate</option><option value="deepl">DeepL</option><option value="libretranslate">{t('translationLocalProvider')}</option></select></label>
-          <label><span>{t('translationApiKey')}{translationProvider === 'libretranslate' ? ` · ${t('translationOptional')}` : ''}</span>{#if translationProvider === 'libretranslate'}<input type="password" value={localTranslatorKeys[selectedLocalTranslatorId] ?? ''} oninput={(event) => localTranslatorKeys[selectedLocalTranslatorId] = event.currentTarget.value} autocomplete="off" />{:else}<input type="password" bind:value={translationApiKey} autocomplete="off" />{/if}</label>
+          <label><span>{t('translationProvider')}</span><select value={translationProvider} onchange={(event) => chooseTranslationProvider(event.currentTarget.value)}><option value="google">Google Translate</option><option value="deepl">DeepL</option><option value="libretranslate">{t('translationLocalProvider')}</option>{#if translationMode === 'selection'}<option value="ai">AI</option>{/if}</select></label>
+          {#if translationProvider === 'ai'}
+            <label><span>{t('aiSelectConfig')}</span><select value={selectedAiProviderId} onchange={(event) => selectAiProvider(event.currentTarget.value)}>{#each aiProviders as provider (provider.id)}<option value={provider.id}>{provider.name}</option>{/each}</select></label>
+            <label><span>{t('aiSelectPrompt')}</span><select value={selectedAiPromptId} onchange={(event) => selectAiPrompt(event.currentTarget.value)}>{#each aiPrompts.filter((prompt) => prompt.category === 'translation') as prompt (prompt.id)}<option value={prompt.id}>{prompt.name}</option>{/each}</select></label>
+            <label class="translation-force"><input type="checkbox" bind:checked={aiIncludeContext} disabled={!activeAiPrompt()?.include_context} />{t('aiContext')}</label>
+            <p class="translation-notice">{aiKeyStatusText(aiKeyStatus)} · <button class="toolbar-action" type="button" onclick={openAiSettings}>{t('aiOpenSettings')}</button></p>
+          {:else}
+            <label><span>{t('translationApiKey')}{translationProvider === 'libretranslate' ? ` · ${t('translationOptional')}` : ''}</span>{#if translationProvider === 'libretranslate'}<input type="password" value={localTranslatorKeys[selectedLocalTranslatorId] ?? ''} oninput={(event) => localTranslatorKeys[selectedLocalTranslatorId] = event.currentTarget.value} autocomplete="off" />{:else}<input type="password" bind:value={translationApiKey} autocomplete="off" />{/if}</label>
+          {/if}
         {#if translationProvider === 'libretranslate'}
           <label><span>{t('translationLocalConfig')}</span><select value={selectedLocalTranslatorId} onchange={(event) => selectLocalTranslator(event.currentTarget.value)}>{#each localTranslators as config (config.id)}<option value={config.id}>{config.name}</option>{/each}</select></label>
           <div class="translation-fields"><label><span>{t('translationLocalName')}</span><input bind:value={localTranslatorName} maxlength="128" /></label><label><span>{t('translationModelLabel')}</span><input bind:value={localTranslatorModel} /></label><label><span>{t('translationTimeout')}</span><input type="number" min="1" max="600" bind:value={localTranslatorTimeout} /></label><label><span>{t('translationMaxTextBytes')}</span><input type="number" min="256" max="1000000" step="1024" bind:value={localTranslatorMaxText} /></label><label><span>{t('translationInterval')}</span><input type="number" min="0" max="60000" step="250" bind:value={localTranslatorDelay} /></label></div>
@@ -1596,7 +2006,7 @@
         {#if translationMode === 'selection'}
           <label class="translation-text-label"><span>{t('translationSelectedText')}</span><textarea rows="4" readonly value={selectedText}></textarea></label>
           <label class="translation-force"><input type="checkbox" bind:checked={translationForce} />{t('translationForceRetry')}</label>
-          {#if translationResult}<label class="translation-text-label"><span>{t('translationResult')}</span><textarea rows="6" readonly value={translationResult}></textarea></label>{/if}
+          {#if translationResult}<label class="translation-text-label"><span>{translationProvider === 'ai' ? t('aiStreamingResult') : t('translationResult')}</span><textarea rows="6" readonly value={translationResult}></textarea></label>{/if}
         {:else}
           <p class="translation-source-path">{selectedDocumentPath}</p>
           {#if translationJobs.length}<div class="translation-job-list" aria-label={t('translationJobs')}>
@@ -1610,15 +2020,77 @@
         {#if translationError}<p class="project-error" role="alert">{translationError}</p>{/if}
         <div class="export-dialog-actions">
           <button class="toolbar-action" onclick={() => void invoke('translate_cache_clear', { projectPath: projectSummary.path }).then(() => translationNotice = t('translationCacheCleared')).catch((error) => translationError = translationErrorText(error))}>{t('translationClearCache')}</button>
-          <button class="toolbar-action" onclick={() => void testTranslationConnection()} disabled={(translationProvider !== 'libretranslate' && !translationApiKey.trim()) || translationTesting || translationBusy}>{translationTesting ? t('loading') : t('translationTestConnection')}</button>
+          <button class="toolbar-action" onclick={() => void testTranslationConnection()} disabled={(translationProvider !== 'libretranslate' && translationProvider !== 'ai' && !translationApiKey.trim()) || (translationProvider === 'ai' && !activeAiProvider()) || translationTesting || translationBusy}>{translationTesting ? t('loading') : t('translationTestConnection')}</button>
           {#if translationBusy}
             {#if translationMode === 'selection'}<button class="toolbar-action" onclick={() => void cancelSelectedTranslation()}>{t('translationCancel')}</button>{:else}<button class="toolbar-action" onclick={() => void stopTranslation('paused')}>{t('translationPause')}</button><button class="toolbar-action" onclick={() => void stopTranslation('cancelled')}>{t('translationCancel')}</button>{/if}
           {:else if translationMode === 'selection'}
-            <button class="toolbar-action toolbar-action--primary" onclick={() => void startSelectedTranslation()} disabled={!selectedText.trim() || (translationProvider !== 'libretranslate' && !translationApiKey.trim())}>{t('translationStart')}</button>
+            <button class="toolbar-action toolbar-action--primary" onclick={() => void startSelectedTranslation()} disabled={!selectedText.trim() || (translationProvider !== 'libretranslate' && translationProvider !== 'ai' && !translationApiKey.trim()) || (translationProvider === 'ai' && (!activeAiProvider() || !activeAiPrompt()))}>{t('translationStart')}</button>
           {:else}
             <button class="toolbar-action toolbar-action--primary" onclick={() => void createAndStartFullTranslation()} disabled={!selectedDocumentPath || (translationProvider !== 'libretranslate' && !translationApiKey.trim())}>{t('translationStart')}</button>
           {/if}
         </div>
+      </dialog>
+    </div>
+  {/if}
+  {#if aiSettingsOpen}
+    <div class="modal-backdrop">
+      <dialog open class="export-dialog ai-dialog" aria-labelledby="ai-settings-title" onkeydown={(event) => { if (event.key === 'Escape') aiSettingsOpen = false; }}>
+        <div class="translation-heading"><h2 id="ai-settings-title">{t('aiSettingsTitle')}</h2><button class="toolbar-action" type="button" onclick={() => aiSettingsOpen = false}>{t('aiDialogClose')}</button></div>
+        {#if aiSettingsError}<p class="project-error" role="alert">{aiSettingsError}</p>{/if}
+        {#if aiSettingsNotice}<p class="translation-notice" role="status">{aiSettingsNotice}</p>{/if}
+        <section class="ai-section">
+          <div class="translation-heading"><h3>{t('aiProvider')}</h3><button class="toolbar-action" type="button" onclick={addAiProvider}>{t('aiAddProvider')}</button></div>
+          {#if aiProviders.length}
+            <label><span>{t('aiSelectConfig')}</span><select value={selectedAiProviderId} onchange={(event) => selectAiProvider(event.currentTarget.value)}>{#each aiProviders as provider (provider.id)}<option value={provider.id}>{provider.name}</option>{/each}</select></label>
+          {:else}
+            <p class="translation-notice">{t('aiNoProviders')}</p>
+          {/if}
+          <div class="translation-fields">
+            <label><span>{t('aiProviderName')}</span><input bind:value={aiDraft.name} maxlength="128" /></label>
+            <label><span>{t('aiProviderKind')}</span><select value={aiDraft.kind} onchange={(event) => changeAiKind(event.currentTarget.value as AiProviderKind)}><option value="openai">OpenAI</option><option value="ollama">Ollama</option><option value="compatible">Compatible</option></select></label>
+            <label><span>{t('aiBaseUrl')}</span><input bind:value={aiDraft.base_url} autocomplete="url" spellcheck="false" /></label>
+            <label><span>{t('aiModel')}</span><input bind:value={aiDraft.model} placeholder={t('aiModelPlaceholder')} maxlength="200" /></label>
+            <label><span>{t('aiTimeout')}</span><input type="number" min="1" max="600" bind:value={aiDraft.timeout_seconds} /></label>
+          </div>
+          <div class="translation-fields">
+            <label class="translation-force"><input type="checkbox" bind:checked={aiDraft.use_dictionary} />{t('aiUseDictionary')}</label>
+            <label class="translation-force"><input type="checkbox" bind:checked={aiDraft.streaming} />{t('aiStreaming')}</label>
+          </div>
+          {#if aiDraft.kind !== 'ollama'}
+            <div class="translation-fields">
+              <label><span>{t('aiApiKey')}</span><input type="password" bind:value={aiApiKey} autocomplete="off" /></label>
+              <label class="translation-force"><input type="checkbox" bind:checked={aiKeyPersist} />{t('aiKeyPersist')}</label>
+            </div>
+            <p class="translation-notice">{aiKeyStatusText(aiKeyStatus)}</p>
+            <div class="translation-config-actions"><button class="toolbar-action" type="button" onclick={() => void saveAiKey()} disabled={!aiApiKey.trim()}>{t('aiKeySave')}</button><button class="toolbar-action" type="button" onclick={() => void deleteAiKey()} disabled={aiKeyStatus === 'missing'}>{t('aiKeyDelete')}</button></div>
+          {/if}
+          {#if aiModels.length}
+            <label><span>{t('aiModelsAvailable')}</span><select value={aiDraft.model} onchange={(event) => aiDraft = { ...aiDraft, model: event.currentTarget.value }}>{#each aiModels as model (model)}<option value={model}>{model}</option>{/each}</select></label>
+          {/if}
+          <div class="translation-config-actions"><button class="toolbar-action" type="button" onclick={() => void testAiConnection()} disabled={aiTesting}>{aiTesting ? t('loading') : t('aiTestConnection')}</button><button class="toolbar-action toolbar-action--primary" type="button" onclick={() => void saveAiProvider()}>{t('aiSaveProvider')}</button><button class="toolbar-action" type="button" onclick={() => void deleteAiProvider()}>{t('aiDeleteProvider')}</button></div>
+        </section>
+        <section class="ai-section">
+          <div class="translation-heading"><h3>{t('aiPromptsTitle')}</h3><button class="toolbar-action" type="button" onclick={addAiPrompt}>{t('aiAddPrompt')}</button></div>
+          {#if aiPrompts.length}
+            <label><span>{t('aiSelectPrompt')}</span><select value={selectedAiPromptId} onchange={(event) => selectAiPrompt(event.currentTarget.value)}>{#each aiPrompts as prompt (prompt.id)}<option value={prompt.id}>{prompt.name}</option>{/each}</select></label>
+          {:else}
+            <p class="translation-notice">{t('aiNoPrompts')}</p>
+          {/if}
+          {#if aiPromptError}<p class="project-error" role="alert">{aiPromptError}</p>{/if}
+          {#if aiPromptNotice}<p class="translation-notice" role="status">{aiPromptNotice}</p>{/if}
+          <div class="translation-fields">
+            <label><span>{t('aiPromptName')}</span><input bind:value={aiPromptDraft.name} maxlength="128" /></label>
+            <label><span>{t('aiPromptCategory')}</span><select value={aiPromptDraft.category} onchange={(event) => aiPromptDraft = { ...aiPromptDraft, category: event.currentTarget.value as AiPromptCategory }}>{#each aiPromptCategories() as category (category.value)}<option value={category.value}>{category.label}</option>{/each}</select></label>
+          </div>
+          <label class="translation-text-label"><span>{t('aiPromptInstruction')}</span><textarea rows="7" bind:value={aiPromptDraft.instruction}></textarea></label>
+          <p class="translation-notice"><strong>{t('aiPromptVariables')}:</strong> {t('aiPromptVariablesHint')}</p>
+          <div class="translation-fields">
+            <label class="translation-force"><input type="checkbox" bind:checked={aiPromptDraft.use_dictionary} />{t('aiPromptUseDictionary')}</label>
+            <label class="translation-force"><input type="checkbox" bind:checked={aiPromptDraft.include_context} />{t('aiPromptIncludeContext')}</label>
+            <label class="translation-force"><input type="checkbox" bind:checked={aiPromptDraft.show_in_context_menu} />{t('aiPromptShowInMenu')}</label>
+          </div>
+          <div class="translation-config-actions"><button class="toolbar-action toolbar-action--primary" type="button" onclick={() => void saveAiPrompt()}>{t('aiSavePrompt')}</button><button class="toolbar-action" type="button" onclick={() => void deleteAiPrompt()}>{t('aiDeletePrompt')}</button></div>
+        </section>
       </dialog>
     </div>
   {/if}
@@ -1644,6 +2116,17 @@
         {:else}<p class="export-empty">{t('exportNoChapters')}</p>{/if}
         <div class="export-dialog-actions"><button class="toolbar-action" onclick={() => exportDialogOpen = false} disabled={exportBusy}>{t('cancel')}</button><button class="toolbar-action toolbar-action--primary" onclick={() => void exportSelectedChapters()} disabled={exportBusy || !exportChapters.length}>{exportBusy ? t('exportInProgress') : t('export')}</button></div>
       </dialog>
+    </div>
+  {/if}
+  {#if aiContextMenu}
+    <div class="ai-context-menu" style={`left:${aiContextMenu.x}px; top:${aiContextMenu.y}px`}>
+      <button type="button" onclick={() => openAiTranslationFromMenu()}>{t('aiMenuTranslate')}</button>
+      {#if aiPrompts.some((prompt) => prompt.show_in_context_menu && prompt.category === 'translation')}
+        <div class="ai-context-title">{t('aiMenuPrompts')}</div>
+        {#each aiPrompts.filter((prompt) => prompt.show_in_context_menu && prompt.category === 'translation') as prompt (prompt.id)}
+          <button type="button" onclick={() => openAiTranslationFromMenu(prompt.id)}>{prompt.name}</button>
+        {/each}
+      {/if}
     </div>
   {/if}
 </div>

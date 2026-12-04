@@ -43,3 +43,17 @@ Versions are pinned in `Cargo.lock`. `reqwest` 0.13.5 declares Rust 1.85; `sha2`
 CI runs `npm run check:licenses`. It walks Cargo's resolved workspace dependency graph and checks installed npm package metadata against the permissive-license allowlist. The exact current MPL-2.0 Tauri versions above are recorded exceptions with warnings; new MPL versions, unknown licenses, and missing license metadata fail the check. Optional npm packages for other operating systems that are not installed on the runner and the final installers still require platform-specific review.
 
 Official API references checked for this stage: [Google Translate v2](https://docs.cloud.google.com/translate/docs/reference/rest/v2/translate), [Google Cloud Translation pricing](https://cloud.google.com/products/translate/pricing), [DeepL Translate API](https://developers.deepl.com/api-reference/translate/request-translation), [DeepL authentication](https://developers.deepl.com/docs/getting-started/auth), and [DeepL API plans](https://support.deepl.com/hc/en-us/articles/360021200939-DeepL-API-plans). These services require provider credentials; price and quota conditions can change, and no cost-free access is promised.
+
+## Stage 6 additions
+
+| Component | Version | License | Use |
+| --- | --- | --- | --- |
+| `keyring` | 4.2.0 | MIT OR Apache-2.0 | System credential store abstraction; default `v1` features |
+| `keyring-core` | 1.1.0 | MIT OR Apache-2.0 | Core keyring API used by `keyring` |
+| `windows-native-keyring-store` | 1.1.0 | MIT OR Apache-2.0 | Windows Credential Manager store |
+| `apple-native-keyring-store` | 1.0.3 | MIT OR Apache-2.0 | macOS Keychain store (target-specific) |
+| `zbus-secret-service-keyring-store` | 1.0.1 | MIT OR Apache-2.0 | Linux Secret Service store (target-specific) |
+
+Versions are pinned in `Cargo.lock`. `keyring` 4.2.0 and its platform stores declare Rust 1.85–1.88; CI uses Rust stable. The Windows graph also resolves Linux-only `zbus`/`secret-service` packages because keyring's default `v1` feature includes all three platform stores; they are not built into the Windows binary. `npm run check:licenses` reported 567 reachable Cargo packages and 92 installed npm packages, with the existing MPL-2.0 Tauri baseline warnings. This section is a targeted notice, not a complete audit of the final installers for all target OSes.
+
+AI requests use the existing `reqwest`/`rustls` stack. No new HTTP client dependency was added for Stage 6. AI provider text and keys are not written to logs or project settings; key storage behavior is covered in ADR-0005 and the Stage 6 report.

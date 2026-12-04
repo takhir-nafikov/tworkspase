@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
+use tworkspace_core::ai;
 use tworkspace_core::documents::{read_document, write_document};
 use tworkspace_core::translation::{
     self, NewTranslationJob, TranslationJob, TranslationProviderId, TranslationRequest,
@@ -145,8 +146,9 @@ pub fn cancel_translation_task(
 
 #[tauri::command]
 pub fn translate_cache_clear(project_path: String) -> Result<(), String> {
-    translation::clear_cache(std::path::Path::new(&project_path))
-        .map_err(|error| translation_error_text(&error))
+    let path = std::path::Path::new(&project_path);
+    translation::clear_cache(path).map_err(|error| translation_error_text(&error))?;
+    ai::clear_cache(path).map_err(|error| error.to_string())
 }
 
 #[tauri::command]

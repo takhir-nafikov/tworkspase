@@ -142,11 +142,7 @@ impl ProjectRepository for FileSystemProjectRepository {
             fs::read(settings_path).map_err(|_| ProjectError::MissingProjectDirectory)?;
         let settings: ProjectSettings =
             serde_json::from_slice(&settings_data).map_err(|_| ProjectError::InvalidManifest)?;
-        if settings.schema_version != crate::settings::SETTINGS_SCHEMA_VERSION
-            || settings
-                .reader_font_size_px
-                .is_some_and(|size| !(8..=48).contains(&size))
-        {
+        if !crate::settings::valid_project_settings(&settings) {
             return Err(ProjectError::InvalidManifest);
         }
         Ok(ProjectSummary { path, manifest })

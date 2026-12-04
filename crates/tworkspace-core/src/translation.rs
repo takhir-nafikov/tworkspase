@@ -220,7 +220,7 @@ fn database_path(project_path: &Path) -> Result<PathBuf, TranslationError> {
     Ok(database)
 }
 
-fn open(project_path: &Path) -> Result<Connection, TranslationError> {
+pub(crate) fn open(project_path: &Path) -> Result<Connection, TranslationError> {
     let mut connection = Connection::open(database_path(project_path)?)
         .map_err(|_| err("translation_storage_error"))?;
     connection

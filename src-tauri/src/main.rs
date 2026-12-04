@@ -20,8 +20,18 @@ use tworkspace_core::documents::{
 use tworkspace_core::project::{
     FileSystemProjectRepository, ProjectError, ProjectRepository, ProjectSummary,
 };
-use tworkspace_core::settings::{load_global_settings, save_global_settings, GlobalSettings};
+use tworkspace_core::settings::{
+    load_global_settings, load_project_settings, save_global_settings, save_project_settings,
+    GlobalSettings, ProjectSettings,
+};
+mod ai_commands;
+mod secrets;
 mod translation_commands;
+use ai_commands::{
+    ai_cache_clear, ai_key_delete, ai_key_set, ai_key_status, ai_test_connection,
+    ai_validate_prompt, cancel_ai_translation, start_ai_translation, AiTasks,
+};
+use secrets::AiSecrets;
 use translation_commands::{
     cancel_translation_task, create_full_translation_job, list_translation_jobs,
     start_full_translation_job, start_selected_translation, stop_full_translation_job,
@@ -42,6 +52,22 @@ fn get_global_settings(app: AppHandle) -> Result<GlobalSettings, String> {
 #[tauri::command]
 fn set_global_settings(app: AppHandle, settings: GlobalSettings) -> Result<(), String> {
     save_global_settings(&config_dir(&app)?, &settings).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_project_settings(project_path: String) -> Result<ProjectSettings, String> {
+    let project = FileSystemProjectRepository
+        .open(std::path::Path::new(&project_path))
+        .map_err(|_| "not_project".to_string())?;
+    load_project_settings(&project.path).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_project_settings(project_path: String, settings: ProjectSettings) -> Result<(), String> {
+    let project = FileSystemProjectRepository
+        .open(std::path::Path::new(&project_path))
+        .map_err(|_| "not_project".to_string())?;
+    save_project_settings(&project.path, &settings).map_err(|error| error.to_string())
 }
 
 fn remember_project(app: &AppHandle, summary: &ProjectSummary) {
@@ -460,6 +486,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(PrototypeTasks::default())
         .manage(TranslationTasks::default())
+        .manage(AiTasks::default())
+        .manage(AiSecrets::default())
         .invoke_handler(tauri::generate_handler![
             prototype_ping,
             start_prototype_task,
@@ -472,8 +500,18 @@ pub fn run() {
             create_full_translation_job,
             start_full_translation_job,
             stop_full_translation_job,
+            start_ai_translation,
+            cancel_ai_translation,
+            ai_test_connection,
+            ai_cache_clear,
+            ai_key_set,
+            ai_key_status,
+            ai_key_delete,
+            ai_validate_prompt,
             get_global_settings,
             set_global_settings,
+            get_project_settings,
+            set_project_settings,
             create_project,
             open_project,
             list_project_documents,

@@ -226,6 +226,7 @@
   function aiErrorText(error: unknown) {
     const code = String(error).split(':')[0];
     if (code === 'ai_auth_error') return t('aiErrorAuth');
+    if (code === 'ai_forbidden') return t('aiErrorForbidden');
     if (code === 'ai_quota') return t('aiErrorQuota');
     if (code === 'ai_network_error') return t('aiErrorNetwork');
     if (code === 'ai_provider_error') return t('aiErrorProvider');

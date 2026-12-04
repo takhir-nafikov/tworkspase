@@ -317,6 +317,7 @@
   "aiMenuPrompts": "Custom prompts",
   "aiOpenSettings": "Configure AI",
   "aiErrorAuth": "The AI provider rejected the API key.",
+  "aiErrorForbidden": "The AI provider denied the request: check region and access permissions.",
   "aiErrorQuota": "The AI provider quota is exhausted or the request is rate-limited.",
   "aiErrorNetwork": "Could not reach the AI provider.",
   "aiErrorProvider": "The AI provider returned an invalid response.",

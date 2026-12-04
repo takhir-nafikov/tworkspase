@@ -310,7 +310,7 @@ fn status_error(kind: AiProviderKind, status: u16, retry_after_seconds: Option<u
     AiError {
         code: match (kind, status) {
             (_, 401) => "ai_auth_error",
-            (_, 403) => "ai_auth_error",
+            (_, 403) => "ai_forbidden",
             (_, 429) => "ai_quota",
             (_, 404) => "ai_model_or_endpoint_not_found",
             (_, 400 | 422) => "ai_invalid_request",

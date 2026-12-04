@@ -238,19 +238,6 @@ PRAGMA user_version = 1;",
     Ok(())
 }
 
-fn read_file_hash(project_path: &Path, relative_path: &str) -> String {
-    if !is_text_document(relative_path) {
-        return String::new();
-    }
-    let Ok(bytes) = fs::read(project_path.join(relative_path)) else {
-        return String::new();
-    };
-    let Ok(content) = String::from_utf8(bytes) else {
-        return String::new();
-    };
-    content_hash(&content)
-}
-
 fn document_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentRecord> {
     Ok(DocumentRecord {
         id: row.get(0)?,
@@ -301,7 +288,10 @@ pub fn sync_documents(project_path: &Path) -> Result<Vec<DocumentRecord>, Histor
         }
     }
     for path in &present {
-        let hash = read_file_hash(project_path, path);
+        // Content hash is intentionally left empty on sync: reading every file
+        // on each history/link call cost O(files × bytes). Integrity checks use
+        // the per-version hash instead.
+        let hash = String::new();
         let existing_id: Option<String> = transaction
             .query_row(
                 "SELECT id FROM documents WHERE relative_path=?1",
@@ -408,34 +398,36 @@ fn version_by_id(connection: &Connection, version_id: &str) -> Result<VersionRow
 }
 
 fn load_content(connection: &Connection, version_id: &str) -> Result<String, HistoryError> {
-    let mut chain = Vec::new();
     let mut current = version_id.to_string();
     let mut visited = HashSet::new();
-    loop {
+    // Rows newer than the checkpoint, newest first. A checkpoint version stores
+    // its full content in base_content; older history is never walked past it.
+    let mut diffs = Vec::new();
+    let checkpoint = loop {
         if !visited.insert(current.clone()) {
             return Err(HistoryError::ChainCorrupt);
         }
         let row = version_by_id(connection, &current)?;
-        let parent = row.parent_id.clone();
-        chain.push(row);
-        match parent {
-            Some(parent) => current = parent,
-            None => break,
+        if row.base_content.is_some() {
+            break row;
         }
-        if chain.len() > 100_000 {
+        let Some(parent) = row.parent_id.clone() else {
+            return Err(HistoryError::ChainCorrupt);
+        };
+        diffs.push(row);
+        if diffs.len() > 100_000 {
             return Err(HistoryError::ChainCorrupt);
         }
-    }
-    chain.reverse();
-    let base = chain.first().ok_or(HistoryError::ChainCorrupt)?;
-    let mut content = base
+        current = parent;
+    };
+    let mut content = checkpoint
         .base_content
         .clone()
         .ok_or(HistoryError::ChainCorrupt)?;
-    if content_hash(&content) != base.content_hash {
+    if content_hash(&content) != checkpoint.content_hash {
         return Err(HistoryError::ChainCorrupt);
     }
-    for row in chain.iter().skip(1) {
+    for row in diffs.iter().rev() {
         let changes: Vec<TextChange> =
             serde_json::from_str(&row.diff_json).map_err(|_| HistoryError::ChainCorrupt)?;
         content = diff::apply_all(&content, &changes).ok_or(HistoryError::ChainCorrupt)?;
@@ -482,6 +474,8 @@ pub fn create_version(
     let mut connection = open(project_path)?;
     let transaction = connection.transaction().map_err(|_| HistoryError::Io)?;
     let latest = latest_version(&transaction, &document.id)?;
+    // Snapshot fallback: when a diff is too large to compute, store the full
+    // content as a checkpoint (base_content set) instead of failing the version.
     let (parent_id, base_content, diff_json) = match latest {
         None => (None, Some(content.clone()), "[]".to_string()),
         Some(latest) => {
@@ -489,15 +483,15 @@ pub fn create_version(
             if latest_content == content {
                 return Err(HistoryError::EmptyDiff);
             }
-            let changes = diff::line_changes(&latest_content, &content)?;
-            if changes.is_empty() {
-                return Err(HistoryError::EmptyDiff);
+            match diff::line_changes(&latest_content, &content) {
+                Ok(changes) if !changes.is_empty() => (
+                    Some(latest.id),
+                    None,
+                    serde_json::to_string(&changes).map_err(|_| HistoryError::ChainCorrupt)?,
+                ),
+                Ok(_) => return Err(HistoryError::EmptyDiff),
+                Err(_) => (Some(latest.id), Some(content.clone()), "[]".to_string()),
             }
-            (
-                Some(latest.id),
-                None,
-                serde_json::to_string(&changes).map_err(|_| HistoryError::ChainCorrupt)?,
-            )
         }
     };
     let id = Uuid::new_v4().to_string();
@@ -623,17 +617,19 @@ pub fn pending_documents(project_path: &Path) -> Result<Vec<PendingHistoryDocume
                 if latest_content == data.content {
                     continue;
                 }
-                let changes = diff::line_changes(&latest_content, &data.content)?;
-                (
-                    changes
-                        .iter()
-                        .map(|change| change.new_text.lines().count())
-                        .sum(),
-                    changes
-                        .iter()
-                        .map(|change| change.old_text.lines().count())
-                        .sum(),
-                )
+                match diff::line_changes(&latest_content, &data.content) {
+                    Ok(changes) => (
+                        changes
+                            .iter()
+                            .map(|change| change.new_text.lines().count())
+                            .sum(),
+                        changes
+                            .iter()
+                            .map(|change| change.old_text.lines().count())
+                            .sum(),
+                    ),
+                    Err(_) => (data.content.lines().count(), latest_content.lines().count()),
+                }
             }
         };
         pending.push(PendingHistoryDocument {
@@ -951,47 +947,44 @@ pub fn link_target_at(
     position: usize,
 ) -> Result<Option<LinkTarget>, HistoryError> {
     let connection = open(project_path)?;
-    let forward: Option<LinkTarget> = connection
-        .query_row(
-            "SELECT t.relative_path, b.target_start, b.target_end, b.confidence, b.origin \
+    let mut matches = Vec::new();
+    let row_to_target = |row: &rusqlite::Row<'_>| {
+        Ok(LinkTarget {
+            target_path: row.get(0)?,
+            target_start: row.get::<_, i64>(1)? as usize,
+            target_end: row.get::<_, i64>(2)? as usize,
+            confidence: row.get(3)?,
+            origin: row.get(4)?,
+        })
+    };
+    let forward = "SELECT t.relative_path, b.target_start, b.target_end, b.confidence, b.origin \
 FROM document_links l JOIN documents s ON s.id=l.source_document_id JOIN documents t ON t.id=l.target_document_id \
 JOIN block_links b ON b.link_id=l.id \
-WHERE s.relative_path=?1 AND b.source_start<=?2 AND b.source_end>?2 LIMIT 1",
-            params![relative_path, position as i64],
-            |row| {
-                Ok(LinkTarget {
-                    target_path: row.get(0)?,
-                    target_start: row.get::<_, i64>(1)? as usize,
-                    target_end: row.get::<_, i64>(2)? as usize,
-                    confidence: row.get(3)?,
-                    origin: row.get(4)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|_| HistoryError::Io)?;
-    if forward.is_some() {
-        return Ok(forward);
+WHERE s.relative_path=?1 AND b.source_start<=?2 AND b.source_end>?2";
+    let reverse = "SELECT s.relative_path, b.source_start, b.source_end, b.confidence, b.origin \
+FROM document_links l JOIN documents s ON s.id=l.source_document_id JOIN documents t ON t.id=l.target_document_id \
+JOIN block_links b ON b.link_id=l.id \
+WHERE t.relative_path=?1 AND b.target_start<=?2 AND b.target_end>?2";
+    for query in [forward, reverse] {
+        let mut statement = connection.prepare(query).map_err(|_| HistoryError::Io)?;
+        let rows = statement
+            .query_map(params![relative_path, position as i64], row_to_target)
+            .map_err(|_| HistoryError::Io)?;
+        for row in rows {
+            matches.push(row.map_err(|_| HistoryError::Io)?);
+        }
     }
-    connection
-        .query_row(
-            "SELECT s.relative_path, b.source_start, b.source_end, b.confidence, b.origin \
-FROM document_links l JOIN documents s ON s.id=l.source_document_id JOIN documents t ON t.id=l.target_document_id \
-JOIN block_links b ON b.link_id=l.id \
-WHERE t.relative_path=?1 AND b.target_start<=?2 AND b.target_end>?2 LIMIT 1",
-            params![relative_path, position as i64],
-            |row| {
-                Ok(LinkTarget {
-                    target_path: row.get(0)?,
-                    target_start: row.get::<_, i64>(1)? as usize,
-                    target_end: row.get::<_, i64>(2)? as usize,
-                    confidence: row.get(3)?,
-                    origin: row.get(4)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|_| HistoryError::Io)
+    // Multiple different targets at one position means the mapping is ambiguous;
+    // showing a guess is worse than showing nothing.
+    let distinct = matches
+        .iter()
+        .map(|target| target.target_path.as_str())
+        .collect::<HashSet<_>>();
+    if distinct.len() == 1 {
+        Ok(matches.into_iter().next())
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn verify_history(project_path: &Path, relative_path: &str) -> Result<bool, HistoryError> {
@@ -1169,6 +1162,51 @@ mod tests {
         assert!(document_links(&project.project, "translations/source.md")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn large_versions_fall_back_to_snapshot_checkpoints() {
+        let project = TempProject::new();
+        let big = "x".repeat(1_100_000) + "\n";
+        project.write("translations/big.md", &big);
+        let base = create_version(&project.project, "translations/big.md", "base").unwrap();
+        assert!(base.is_base);
+        let big_next = big.clone() + "extra\n";
+        project.overwrite("translations/big.md", &big, &big_next);
+        let version = create_version(&project.project, "translations/big.md", "snapshot").unwrap();
+        assert!(!version.is_base);
+        assert!(verify_history(&project.project, "translations/big.md").unwrap());
+        assert_eq!(
+            list_versions(&project.project, "translations/big.md")
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn ambiguous_link_target_is_not_guessed() {
+        let project = TempProject::new();
+        project.write("translations/source.md", "P1\n\nP2\n");
+        project.write("translations/target1.md", "T1\n\nT2\n");
+        project.write("translations/target2.md", "U1\n\nU2\n");
+        create_document_link(
+            &project.project,
+            "translations/source.md",
+            "translations/target1.md",
+        )
+        .unwrap();
+        create_document_link(
+            &project.project,
+            "translations/source.md",
+            "translations/target2.md",
+        )
+        .unwrap();
+        assert!(
+            link_target_at(&project.project, "translations/source.md", 0)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub struct AiTranslateOptions {
     pub previous_paragraph: String,
     pub next_paragraph: String,
     pub force: bool,
+    #[serde(default)]
+    pub scope: Vec<String>,
 }
 
 fn ai_error_text(error: &AiError) -> String {
@@ -116,14 +118,14 @@ pub fn ai_cache_clear(project_path: String) -> Result<(), String> {
     ai::clear_cache(Path::new(&project_path)).map_err(|error| ai_error_text(&error))
 }
 
-#[tauri::command]
-pub fn start_ai_translation(
+fn start_ai_request(
     app: AppHandle,
-    tasks: State<'_, AiTasks>,
-    secrets: State<'_, AiSecrets>,
+    tasks: &AiTasks,
+    secrets: &AiSecrets,
     project_path: String,
     task_id: String,
     options: AiTranslateOptions,
+    expected_category: ai::AiPromptCategory,
 ) -> Result<(), String> {
     if task_id.trim().is_empty()
         || options.text.trim().is_empty()
@@ -152,9 +154,28 @@ pub fn start_ai_translation(
         .find(|prompt| prompt.id == options.prompt_id)
         .cloned()
         .ok_or_else(|| "ai_prompt_missing".to_string())?;
-    if prompt.category != ai::AiPromptCategory::Translation {
-        return Err("ai_prompt_not_translation".into());
+    if prompt.category != expected_category {
+        return Err("ai_prompt_wrong_category".into());
     }
+    let extra_instruction = if expected_category == ai::AiPromptCategory::Proofreading {
+        let allowed = ["punctuation", "spelling", "grammar", "comprehensive"];
+        let selected = options
+            .scope
+            .iter()
+            .filter(|scope| allowed.contains(&scope.as_str()))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let scope = if selected.is_empty() {
+            allowed.join(", ")
+        } else {
+            selected.join(", ")
+        };
+        format!(
+            "Review scope: {scope}. Return only the corrected text, without commentary or Markdown fences."
+        )
+    } else {
+        String::new()
+    };
     let context = if options.include_context && prompt.include_context {
         format!(
             "{}\n{}",
@@ -187,6 +208,7 @@ pub fn start_ai_translation(
         next_paragraph: options.next_paragraph,
         dictionary,
         include_context: options.include_context,
+        extra_instruction,
     };
     let api_key = secrets.get_key(&config.id);
     if config.kind == ai::AiProviderKind::OpenAi && api_key.trim().is_empty() {
@@ -268,6 +290,46 @@ pub fn start_ai_translation(
     });
     active.insert(task_id, handle);
     Ok(())
+}
+
+#[tauri::command]
+pub fn start_ai_translation(
+    app: AppHandle,
+    tasks: State<'_, AiTasks>,
+    secrets: State<'_, AiSecrets>,
+    project_path: String,
+    task_id: String,
+    options: AiTranslateOptions,
+) -> Result<(), String> {
+    start_ai_request(
+        app,
+        tasks.inner(),
+        secrets.inner(),
+        project_path,
+        task_id,
+        options,
+        ai::AiPromptCategory::Translation,
+    )
+}
+
+#[tauri::command]
+pub fn start_ai_proofreading(
+    app: AppHandle,
+    tasks: State<'_, AiTasks>,
+    secrets: State<'_, AiSecrets>,
+    project_path: String,
+    task_id: String,
+    options: AiTranslateOptions,
+) -> Result<(), String> {
+    start_ai_request(
+        app,
+        tasks.inner(),
+        secrets.inner(),
+        project_path,
+        task_id,
+        options,
+        ai::AiPromptCategory::Proofreading,
+    )
 }
 
 #[tauri::command]

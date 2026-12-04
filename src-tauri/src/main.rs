@@ -11,6 +11,7 @@ use tworkspace_core::dictionary::{
     self, DictionaryEntry, DictionaryImportReport, DictionaryTextMatch, DictionaryTextRange,
     GlobalDictionaryEntry,
 };
+use tworkspace_core::diff::{self as text_diff, TextChange};
 use tworkspace_core::documents::{
     document_revision, import_project_document, list_project_entries, list_recovery_drafts,
     load_session, read_document, read_project_binary_document, remove_recovery_draft,
@@ -29,7 +30,8 @@ mod secrets;
 mod translation_commands;
 use ai_commands::{
     ai_cache_clear, ai_key_delete, ai_key_set, ai_key_status, ai_test_connection,
-    ai_validate_prompt, cancel_ai_translation, start_ai_translation, AiTasks,
+    ai_validate_prompt, cancel_ai_translation, start_ai_proofreading, start_ai_translation,
+    AiTasks,
 };
 use secrets::AiSecrets;
 use translation_commands::{
@@ -52,6 +54,11 @@ fn get_global_settings(app: AppHandle) -> Result<GlobalSettings, String> {
 #[tauri::command]
 fn set_global_settings(app: AppHandle, settings: GlobalSettings) -> Result<(), String> {
     save_global_settings(&config_dir(&app)?, &settings).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn diff_text(original: String, revised: String) -> Result<Vec<TextChange>, String> {
+    text_diff::line_changes(&original, &revised).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -501,7 +508,9 @@ pub fn run() {
             start_full_translation_job,
             stop_full_translation_job,
             start_ai_translation,
+            start_ai_proofreading,
             cancel_ai_translation,
+            diff_text,
             ai_test_connection,
             ai_cache_clear,
             ai_key_set,

@@ -73,6 +73,24 @@
   let aiContextMenu = $state<{ x: number; y: number; text: string; previous: string; next: string } | null>(null);
   let projectReaderFontSize = $state<number | null>(null);
   let unlistenAi: UnlistenFn | undefined;
+  let proofreadingOpen = $state(false);
+  let proofreadingPromptId = $state('');
+  let proofreadingScope = $state({ punctuation: true, spelling: true, grammar: true, comprehensive: true });
+  let proofreadingOriginal = $state('');
+  let proofreadingResult = $state('');
+  let proofreadingChanges = $state<TextChange[]>([]);
+  let proofreadingSelectedIds = $state<number[]>([]);
+  let proofreadingTaskId = $state('');
+  let proofreadingBusy = $state(false);
+  let proofreadingError = $state('');
+  let proofreadingNotice = $state('');
+  let proofreadingFrom = 0;
+  let proofreadingTo = 0;
+  let proofreadingDocLength = 0;
+  let proofreadingPath = '';
+  let activeEditorView: EditorView | undefined;
+  let activeEditorPath = '';
+  let selectedRange = $state<{ from: number; to: number } | null>(null);
   let translationLanguages = $state<Array<{ code: string; name: string }>>([]);
   let translationBlockSize = $state(4000);
   let translationInterval = $state(1000);
@@ -126,6 +144,7 @@
   type AiKeyStatus = 'stored' | 'session' | 'missing';
   type AiKeySaveResult = { persisted: boolean; fallback_reason: string | null };
   type AiEvent = { task_id: string; status: string; delta: string | null; text: string | null; error_code: string | null; retry_after_seconds: number | null; cached: boolean };
+  type TextChange = { id: number; old_start: number; old_end: number; old_text: string; new_text: string };
   type GlobalSettings = { schema_version: number; locale: Locale; theme: 'system' | 'light' | 'dark'; recent_projects: string[]; libretranslate_url: string; local_translators?: LocalTranslatorConfig[]; ai_providers?: AiProviderConfig[] };
   type ProjectSettings = { schema_version: number; reader_font_size_px: number | null; ai_prompts?: AiPromptTemplate[] };
   type ProjectEntry = { relative_path: string; name: string; directory: boolean };
@@ -146,6 +165,9 @@
   }
   function defaultAiPrompt(): AiPromptTemplate {
     return { id: `prompt-${crypto.randomUUID()}`, name: 'Translation', instruction: 'Translate the following text into {{target_language}}.\n\n{{selected_text}}', category: 'translation', use_dictionary: true, include_context: false, show_in_context_menu: true };
+  }
+  function defaultProofreadingPrompt(): AiPromptTemplate {
+    return { id: `prompt-${crypto.randomUUID()}`, name: 'Proofreading', instruction: 'Proofread the following text. Preserve the author\'s meaning, names and Markdown. Return only the corrected text without commentary.\n\n{{selected_text}}', category: 'proofreading', use_dictionary: true, include_context: false, show_in_context_menu: true };
   }
   function aiProviderKindName(kind: AiProviderKind) { return kind === 'openai' ? 'OpenAI' : kind === 'ollama' ? 'Ollama' : 'Compatible'; }
   function aiPromptCategories(): Array<{ value: AiPromptCategory; label: string }> { return [{ value: 'translation', label: t('aiPromptTranslation') }, { value: 'proofreading', label: t('aiPromptProofreading') }, { value: 'other', label: t('aiPromptOther') }]; }
@@ -848,6 +870,9 @@
                 this.saveViewState();
                 aiContextMenu = null;
                 const { from, to } = update.state.selection.main;
+                activeEditorView = update.view;
+                activeEditorPath = this.path ?? '';
+                selectedRange = from < to ? { from, to } : null;
                 selectedText = from < to ? update.state.doc.sliceString(from, to) : '';
                 if (from < to) {
                   const before = update.state.doc.sliceString(Math.max(0, from - 4000), from);
@@ -880,6 +905,9 @@
                 if (from >= to) return false;
                 const text = view.state.doc.sliceString(from, to);
                 if (!text.trim()) return false;
+                activeEditorView = view;
+                activeEditorPath = this.path ?? '';
+                selectedRange = { from, to };
                 const before = view.state.doc.sliceString(Math.max(0, from - 4000), from);
                 const after = view.state.doc.sliceString(to, Math.min(view.state.doc.length, to + 4000));
                 aiContextMenu = {
@@ -895,6 +923,13 @@
             }),
           ],
           parent: host,
+        });
+        this.editor.dom.addEventListener('focusin', () => {
+          if (!this.editor) return;
+          activeEditorView = this.editor;
+          activeEditorPath = this.path ?? '';
+          const { from, to } = this.editor.state.selection.main;
+          selectedRange = from < to ? { from, to } : null;
         });
         this.editor.dom.addEventListener('keydown', this.readOnlyKeydown, true);
         dictionaryEditors.add(this.editor);
@@ -1391,6 +1426,160 @@
     } catch (error) { translationBusy = false; translationError = aiErrorText(error); }
   }
 
+  function ensureProofreadingPrompt(): AiPromptTemplate | undefined {
+    const existing = aiPrompts.find((prompt) => prompt.category === 'proofreading');
+    if (existing) return existing;
+    const prompt = defaultProofreadingPrompt();
+    aiPrompts = [...aiPrompts, prompt];
+    selectedAiPromptId = prompt.id;
+    aiPromptDraft = { ...prompt };
+    void persistProjectSettings().catch((error) => { aiPromptError = aiErrorText(error); });
+    return prompt;
+  }
+
+  function openProofreading() {
+    const view = activeEditorView;
+    if (!view || !selectedRange || !selectedText.trim()) return;
+    if (!view.contentDOM.isContentEditable) { documentStatus = t('documentReadOnly'); return; }
+    const prompt = ensureProofreadingPrompt();
+    if (!prompt) return;
+    proofreadingOriginal = selectedText;
+    proofreadingFrom = selectedRange.from;
+    proofreadingTo = selectedRange.to;
+    proofreadingDocLength = view.state.doc.length;
+    proofreadingPath = activeEditorPath || selectedDocumentPath;
+    proofreadingPromptId = prompt.id;
+    proofreadingScope = { punctuation: true, spelling: true, grammar: true, comprehensive: true };
+    proofreadingResult = '';
+    proofreadingChanges = [];
+    proofreadingSelectedIds = [];
+    proofreadingError = '';
+    proofreadingNotice = '';
+    proofreadingBusy = false;
+    proofreadingTaskId = '';
+    proofreadingOpen = true;
+  }
+
+  function openProofreadingFromMenu() {
+    if (aiContextMenu) {
+      selectedText = aiContextMenu.text;
+      selectedPreviousParagraph = aiContextMenu.previous;
+      selectedNextParagraph = aiContextMenu.next;
+      selectedRange = activeEditorView ? { from: activeEditorView.state.selection.main.from, to: activeEditorView.state.selection.main.to } : selectedRange;
+    }
+    aiContextMenu = null;
+    openProofreading();
+  }
+
+  function proofreadingScopeValues() {
+    return (['punctuation', 'spelling', 'grammar', 'comprehensive'] as const).filter((key) => proofreadingScope[key]);
+  }
+
+  async function startProofreading() {
+    const provider = activeAiProvider();
+    const prompt = aiPrompts.find((item) => item.id === proofreadingPromptId);
+    if (!projectSummary || !provider || !prompt) {
+      proofreadingError = !provider ? t('proofreadingNoProvider') : t('proofreadingNoPrompt');
+      return;
+    }
+    proofreadingError = '';
+    proofreadingNotice = '';
+    proofreadingResult = '';
+    proofreadingChanges = [];
+    proofreadingSelectedIds = [];
+    proofreadingBusy = true;
+    proofreadingTaskId = `proofreading-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    try {
+      await invoke('start_ai_proofreading', {
+        projectPath: projectSummary.path,
+        taskId: proofreadingTaskId,
+        options: {
+          configId: provider.id,
+          promptId: prompt.id,
+          sourceLanguage: translationSourceLanguage,
+          targetLanguage: translationTargetLanguage,
+          text: proofreadingOriginal,
+          includeContext: false,
+          previousParagraph: '',
+          nextParagraph: '',
+          force: false,
+          scope: proofreadingScopeValues(),
+        },
+      });
+    } catch (error) {
+      proofreadingBusy = false;
+      proofreadingError = aiErrorText(error);
+    }
+  }
+
+  async function buildProofreadingDiff() {
+    if (!proofreadingResult.trim()) {
+      proofreadingNotice = t('proofreadingNoChanges');
+      return;
+    }
+    try {
+      const changes = await invoke<TextChange[]>('diff_text', { original: proofreadingOriginal, revised: proofreadingResult });
+      proofreadingChanges = changes;
+      proofreadingSelectedIds = changes.map((change) => change.id);
+      proofreadingNotice = changes.length ? '' : t('proofreadingNoChanges');
+    } catch (error) {
+      proofreadingError = String(error).includes('diff_too_many') ? t('proofreadingTooManyChanges') : t('proofreadingDiffError');
+    }
+  }
+
+  function toggleProofreadingChange(id: number, checked: boolean) {
+    proofreadingSelectedIds = checked
+      ? [...new Set([...proofreadingSelectedIds, id])]
+      : proofreadingSelectedIds.filter((selected) => selected !== id);
+  }
+
+  function selectAllProofreading() {
+    proofreadingSelectedIds = proofreadingChanges.map((change) => change.id);
+  }
+
+  function rejectAllProofreading() {
+    proofreadingOpen = false;
+    proofreadingBusy = false;
+  }
+
+  async function cancelProofreading() {
+    if (!proofreadingTaskId) return;
+    try { await invoke('cancel_ai_translation', { taskId: proofreadingTaskId }); }
+    catch (error) { proofreadingError = aiErrorText(error); }
+    proofreadingBusy = false;
+    proofreadingTaskId = '';
+  }
+
+  function applyProofreading() {
+    const view = activeEditorView;
+    if (!view || !view.dom.isConnected || activeEditorPath !== proofreadingPath) {
+      proofreadingError = t('proofreadingConflict');
+      return;
+    }
+    if (view.state.doc.length !== proofreadingDocLength || view.state.doc.sliceString(proofreadingFrom, proofreadingTo) !== proofreadingOriginal) {
+      proofreadingError = t('proofreadingConflict');
+      return;
+    }
+    const selected = proofreadingChanges
+      .filter((change) => proofreadingSelectedIds.includes(change.id))
+      .sort((left, right) => left.old_start - right.old_start);
+    if (!selected.length) {
+      proofreadingNotice = t('proofreadingNoChanges');
+      return;
+    }
+    view.dispatch({
+      changes: selected.map((change) => ({
+        from: proofreadingFrom + change.old_start,
+        to: proofreadingFrom + change.old_end,
+        insert: change.new_text,
+      })),
+      userEvent: 'input.ai-proofreading',
+    });
+    proofreadingOpen = false;
+    proofreadingBusy = false;
+    documentStatus = t('proofreadingApplied');
+  }
+
   async function loadSettings() {
     try {
       const settings = await invoke<GlobalSettings>('get_global_settings');
@@ -1864,6 +2053,22 @@
     }).then((unlisten) => { if (disposed) unlisten(); else unlistenTranslation = unlisten; });
     void listen<AiEvent>('ai-task', (event) => {
       const payload = event.payload;
+      if (payload.task_id === proofreadingTaskId) {
+        if (payload.status === 'chunk' && payload.delta) proofreadingResult += payload.delta;
+        if (payload.status === 'complete') {
+          proofreadingBusy = false;
+          if (payload.text !== null) proofreadingResult = payload.text;
+          proofreadingTaskId = '';
+          void buildProofreadingDiff();
+        }
+        if (payload.status === 'failed') {
+          proofreadingBusy = false;
+          proofreadingError = payload.error_code ? aiErrorText(payload.error_code) : t('aiErrorGeneric');
+          if (payload.retry_after_seconds !== null) proofreadingError = t('translationRetryAfter').replace('{seconds}', String(payload.retry_after_seconds));
+          proofreadingTaskId = '';
+        }
+        return;
+      }
       if (payload.task_id !== aiTaskId) return;
       if (payload.status === 'chunk' && payload.delta) {
         translationResult += payload.delta;
@@ -1938,7 +2143,7 @@
         <div class="rail-footer"><span class="status-dot"></span> {t('localPrototype')}</div>
       </aside>
       <section class="work-area" aria-label={t('workspace')}>
-        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={() => void openDictionary(selectedText)}>{t('dictionaryAddSelection')}</button><button class="toolbar-action" onclick={() => openTranslation('selection')} disabled={!selectedText.trim()}>{t('translateSelection')}</button><button class="toolbar-action" onclick={() => openAiTranslation()} disabled={!selectedText.trim() || !aiProviders.length}>{t('aiTranslate')}</button><button class="toolbar-action" onclick={openAiSettings}>{t('aiOpenSettings')}</button><button class="toolbar-action" onclick={() => openTranslation('document')} disabled={!/\.(md|markdown|txt)$/i.test(selectedDocumentPath)}>{t('translateDocument')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
+        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={() => void openDictionary(selectedText)}>{t('dictionaryAddSelection')}</button><button class="toolbar-action" onclick={() => openTranslation('selection')} disabled={!selectedText.trim()}>{t('translateSelection')}</button><button class="toolbar-action" onclick={() => openAiTranslation()} disabled={!selectedText.trim() || !aiProviders.length}>{t('aiTranslate')}</button><button class="toolbar-action" onclick={openProofreading} disabled={!selectedText.trim() || !aiProviders.length}>{t('aiProofreading')}</button><button class="toolbar-action" onclick={openAiSettings}>{t('aiOpenSettings')}</button><button class="toolbar-action" onclick={() => openTranslation('document')} disabled={!/\.(md|markdown|txt)$/i.test(selectedDocumentPath)}>{t('translateDocument')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
         <div class="dock-host" bind:this={dockHost}></div>
         <footer class="statusbar"><span class="saved-indicator"><span class="status-dot"></span>{documentStatus || t('sessionAutosaved')}</span><span>{t('stage')}</span></footer>
       </section>
@@ -2027,6 +2232,55 @@
             <button class="toolbar-action toolbar-action--primary" onclick={() => void startSelectedTranslation()} disabled={!selectedText.trim() || (translationProvider !== 'libretranslate' && translationProvider !== 'ai' && !translationApiKey.trim()) || (translationProvider === 'ai' && (!activeAiProvider() || !activeAiPrompt()))}>{t('translationStart')}</button>
           {:else}
             <button class="toolbar-action toolbar-action--primary" onclick={() => void createAndStartFullTranslation()} disabled={!selectedDocumentPath || (translationProvider !== 'libretranslate' && !translationApiKey.trim())}>{t('translationStart')}</button>
+          {/if}
+        </div>
+      </dialog>
+    </div>
+  {/if}
+  {#if proofreadingOpen}
+    <div class="modal-backdrop">
+      <dialog open class="export-dialog proofreading-dialog" aria-labelledby="proofreading-title" onkeydown={(event) => { if (event.key === 'Escape' && !proofreadingBusy) proofreadingOpen = false; }}>
+        <div class="translation-heading"><h2 id="proofreading-title">{t('proofreadingTitle')}</h2><button class="toolbar-action" type="button" onclick={() => proofreadingOpen = false} disabled={proofreadingBusy}>{t('aiDialogClose')}</button></div>
+        <p class="translation-disclosure">{t('aiDisclosure')}</p>
+        <div class="translation-fields">
+          <label><span>{t('proofreadingPrompt')}</span><select value={proofreadingPromptId} onchange={(event) => proofreadingPromptId = event.currentTarget.value} disabled={proofreadingBusy}>{#each aiPrompts.filter((prompt) => prompt.category === 'proofreading') as prompt (prompt.id)}<option value={prompt.id}>{prompt.name}</option>{/each}</select></label>
+          <label><span>{t('aiSelectConfig')}</span><select value={selectedAiProviderId} onchange={(event) => selectAiProvider(event.currentTarget.value)} disabled={proofreadingBusy}>{#each aiProviders as provider (provider.id)}<option value={provider.id}>{provider.name}</option>{/each}</select></label>
+        </div>
+        <div class="translation-fields">
+          <label class="translation-force"><input type="checkbox" bind:checked={proofreadingScope.punctuation} disabled={proofreadingBusy} />{t('proofreadingPunctuation')}</label>
+          <label class="translation-force"><input type="checkbox" bind:checked={proofreadingScope.spelling} disabled={proofreadingBusy} />{t('proofreadingSpelling')}</label>
+          <label class="translation-force"><input type="checkbox" bind:checked={proofreadingScope.grammar} disabled={proofreadingBusy} />{t('proofreadingGrammar')}</label>
+          <label class="translation-force"><input type="checkbox" bind:checked={proofreadingScope.comprehensive} disabled={proofreadingBusy} />{t('proofreadingComprehensive')}</label>
+        </div>
+        <label class="translation-text-label"><span>{t('proofreadingOriginal')}</span><textarea rows="5" readonly value={proofreadingOriginal}></textarea></label>
+        {#if proofreadingBusy}<p class="translation-notice" role="status">{t('proofreadingRunning')}</p>{/if}
+        {#if proofreadingResult && !proofreadingChanges.length && !proofreadingBusy}
+          <label class="translation-text-label"><span>{t('proofreadingResult')}</span><textarea rows="5" readonly value={proofreadingResult}></textarea></label>
+        {/if}
+        {#if proofreadingChanges.length}
+          <div class="proofreading-changes">
+            {#each proofreadingChanges as change (change.id)}
+              <label class="proofreading-change">
+                <input type="checkbox" checked={proofreadingSelectedIds.includes(change.id)} onchange={(event) => toggleProofreadingChange(change.id, event.currentTarget.checked)} disabled={proofreadingBusy} />
+                <div>
+                  <div class="proofreading-change-title">{t('proofreadingChange')} #{change.id + 1}</div>
+                  <div class="proofreading-line proofreading-line--old"><span>{t('proofreadingOld')}:</span><pre>{change.old_text || '∅'}</pre></div>
+                  <div class="proofreading-line proofreading-line--new"><span>{t('proofreadingNew')}:</span><pre>{change.new_text || '∅'}</pre></div>
+                </div>
+              </label>
+            {/each}
+          </div>
+        {/if}
+        {#if proofreadingNotice}<p class="translation-notice" role="status">{proofreadingNotice}</p>{/if}
+        {#if proofreadingError}<p class="project-error" role="alert">{proofreadingError}</p>{/if}
+        <div class="export-dialog-actions">
+          {#if proofreadingBusy}
+            <button class="toolbar-action" type="button" onclick={() => void cancelProofreading()}>{t('translationCancel')}</button>
+          {:else}
+            <button class="toolbar-action" type="button" onclick={selectAllProofreading} disabled={!proofreadingChanges.length}>{t('proofreadingSelectAll')}</button>
+            <button class="toolbar-action" type="button" onclick={rejectAllProofreading}>{t('proofreadingRejectAll')}</button>
+            <button class="toolbar-action" type="button" onclick={applyProofreading} disabled={!proofreadingSelectedIds.length}>{t('proofreadingApplySelected')}</button>
+            <button class="toolbar-action toolbar-action--primary" type="button" onclick={() => void startProofreading()} disabled={!activeAiProvider() || !proofreadingPromptId}>{t('proofreadingStart')}</button>
           {/if}
         </div>
       </dialog>
@@ -2121,6 +2375,7 @@
   {#if aiContextMenu}
     <div class="ai-context-menu" style={`left:${aiContextMenu.x}px; top:${aiContextMenu.y}px`}>
       <button type="button" onclick={() => openAiTranslationFromMenu()}>{t('aiMenuTranslate')}</button>
+      <button type="button" onclick={openProofreadingFromMenu}>{t('aiProofreading')}</button>
       {#if aiPrompts.some((prompt) => prompt.show_in_context_menu && prompt.category === 'translation')}
         <div class="ai-context-title">{t('aiMenuPrompts')}</div>
         {#each aiPrompts.filter((prompt) => prompt.show_in_context_menu && prompt.category === 'translation') as prompt (prompt.id)}

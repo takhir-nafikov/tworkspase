@@ -57,3 +57,12 @@ Official API references checked for this stage: [Google Translate v2](https://do
 Versions are pinned in `Cargo.lock`. `keyring` 4.2.0 and its platform stores declare Rust 1.85–1.88; CI uses Rust stable. The Windows graph also resolves Linux-only `zbus`/`secret-service` packages because keyring's default `v1` feature includes all three platform stores; they are not built into the Windows binary. `npm run check:licenses` reported 567 reachable Cargo packages and 92 installed npm packages, with the existing MPL-2.0 Tauri baseline warnings. This section is a targeted notice, not a complete audit of the final installers for all target OSes.
 
 AI requests use the existing `reqwest`/`rustls` stack. No new HTTP client dependency was added for Stage 6. AI provider text and keys are not written to logs or project settings; key storage behavior is covered in ADR-0005 and the Stage 6 report.
+
+## Stage 7 additions
+
+| Component | Version | License | Use |
+| --- | --- | --- | --- |
+| `similar` | 3.2.1 | Apache-2.0 | Line-oriented diff for AI proofreading |
+| `bstr` | 1.14.0 | MIT OR Apache-2.0 | Transitive dependency of `similar` |
+
+Versions are pinned in `Cargo.lock`. The diff is built in Rust and returned to the frontend as UTF-16 offsets; the frontend applies only selected changes through a CodeMirror transaction. Diff and undo behavior are described in ADR-0006 and the Stage 7 report. This remains a targeted notice, not a complete audit of the final artifact.

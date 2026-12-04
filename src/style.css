@@ -200,6 +200,16 @@ button { font: inherit; }
 .ai-context-menu button { padding: 7px 9px; color: var(--text); background: transparent; border: 0; border-radius: 4px; text-align: left; font-size: 11px; }
 .ai-context-menu button:hover, .ai-context-menu button:focus-visible { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); }
 .ai-context-title { padding: 6px 9px 3px; color: var(--muted); font-size: 9px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+.proofreading-dialog { width: min(820px, 100%); overflow: auto; }
+.proofreading-changes { display: grid; gap: 8px; max-height: 320px; overflow: auto; }
+.proofreading-change { display: flex; align-items: flex-start; gap: 9px; padding: 8px; border: 1px solid var(--line); border-radius: 5px; font-size: 11px; }
+.proofreading-change > div { display: grid; min-width: 0; flex: 1; gap: 4px; }
+.proofreading-change-title { color: var(--muted); font-size: 10px; font-weight: 700; }
+.proofreading-line { display: flex; gap: 8px; min-width: 0; }
+.proofreading-line > span { flex: 0 0 44px; color: var(--muted); font-size: 10px; }
+.proofreading-line pre { min-width: 0; margin: 0; padding: 4px 6px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 4px; font: 11px/1.45 ui-monospace, Consolas, monospace; }
+.proofreading-line--old pre { background: color-mix(in srgb, #bd3434 8%, var(--surface)); }
+.proofreading-line--new pre { background: color-mix(in srgb, #2f8a5b 10%, var(--surface)); }
 .export-dialog h3 { font-size: 12px; }
 .export-field { display: grid; gap: 5px; color: var(--muted); font-size: 11px; }
 .export-field input, .export-field select { min-width: 0; padding: 8px 9px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; font: inherit; }

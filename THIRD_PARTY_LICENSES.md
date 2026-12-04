@@ -74,3 +74,13 @@ Versions are pinned in `Cargo.lock`. The diff is built in Rust and returned to t
 | `uuid` | 1.29.3 | Apache-2.0 OR MIT | Stable UUIDs for documents, versions and links |
 
 `uuid` declares Rust 1.89; CI uses Rust stable. Versions are pinned in `Cargo.lock`. History and links are stored in the project-local `.workspace/history.sqlite`; the schema and limitations are described in ADR-0007 and the Stage 8 report. This remains a targeted notice, not a complete audit of the final artifact.
+
+## Stage 9 additions
+
+| Component | Version | License | Use |
+| --- | --- | --- | --- |
+| `vitest` | 5.1.2 | MIT | Frontend unit tests |
+| `@playwright/test` | 1.65.2 | Apache-2.0 | Frontend E2E tests |
+| Playwright Chromium | downloaded by Playwright | Chromium/BSD-style notices | Test runtime only; not part of the application bundle |
+
+Versions are pinned in `package-lock.json`. Playwright browsers are downloaded by the test environment and are not redistributed with T Workspace. `npm run check:licenses` reported 569 reachable Cargo packages and 112 installed npm packages; `npm audit --omit=dev` reported zero vulnerabilities. The Windows MSI/NSIS artifacts were built locally but not signed or audited as a complete distribution.

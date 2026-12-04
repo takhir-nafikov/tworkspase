@@ -7,8 +7,12 @@
     "predev": "node scripts/prepare-pdfjs-assets.mjs",
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
+    "build:release": "tauri build",
     "check:licenses": "node scripts/check-licenses.mjs",
     "postbuild": "node scripts/prepare-pdfjs-assets.mjs dist",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -27,9 +31,11 @@
     "svelte": "^5.0.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
     "@tauri-apps/cli": "^2.0.0",
     "typescript": "^5.7.0",
-    "vite": "^6.0.0"
+    "vite": "^6.0.0",
+    "vitest": "^5.1.2"
   }
 }

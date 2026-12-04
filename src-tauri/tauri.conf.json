@@ -24,7 +24,12 @@
     }
   },
   "bundle": {
-    "active": false,
-    "targets": "all"
+    "active": true,
+    "targets": "all",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "category": "Productivity",
+    "shortDescription": "Local workspace for reading, translating and editing books",
+    "longDescription": "T Workspace is a local cross-platform workspace for reading, translating and editing books and documents. Project data stays on disk; cloud providers are contacted only on explicit user action.",
+    "copyright": "Copyright T Workspace"
   }
 }

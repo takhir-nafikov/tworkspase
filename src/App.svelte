@@ -2414,12 +2414,14 @@
     applyTheme();
     let disposed = false;
     let unlistenClose: UnlistenFn | undefined;
-    const appWindow = getCurrentWindow();
-    void appWindow.onCloseRequested((event) => {
-      if (allowWindowClose || !projectSummary) return;
-      event.preventDefault();
-      void handleWindowClose(appWindow);
-    }).then((unlisten) => { if (disposed) unlisten(); else unlistenClose = unlisten; });
+    if ('__TAURI_INTERNALS__' in window) {
+      const appWindow = getCurrentWindow();
+      void appWindow.onCloseRequested((event) => {
+        if (allowWindowClose || !projectSummary) return;
+        event.preventDefault();
+        void handleWindowClose(appWindow);
+      }).then((unlisten) => { if (disposed) unlisten(); else unlistenClose = unlisten; }).catch(() => undefined);
+    }
     void listen<TranslationEvent>('translation-task', (event) => {
       const payload = event.payload;
       if (payload.task_id === translationTaskId) {
@@ -2441,7 +2443,7 @@
         }
         void refreshTranslationJobs();
       }
-    }).then((unlisten) => { if (disposed) unlisten(); else unlistenTranslation = unlisten; });
+    }).then((unlisten) => { if (disposed) unlisten(); else unlistenTranslation = unlisten; }).catch(() => undefined);
     void listen<AiEvent>('ai-task', (event) => {
       const payload = event.payload;
       if (payload.task_id === proofreadingTaskId) {
@@ -2476,7 +2478,7 @@
         if (payload.retry_after_seconds !== null) translationError = t('translationRetryAfter').replace('{seconds}', String(payload.retry_after_seconds));
         aiTaskId = '';
       }
-    }).then((unlisten) => { if (disposed) unlisten(); else unlistenAi = unlisten; });
+    }).then((unlisten) => { if (disposed) unlisten(); else unlistenAi = unlisten; }).catch(() => undefined);
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const onThemeChange = () => { if (themeMode === 'system') applyTheme(); };
     media.addEventListener('change', onThemeChange);

@@ -5,3 +5,7 @@ src-tauri/target/
 src-tauri/src-tauri/target/
 /target/
 *.log
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/

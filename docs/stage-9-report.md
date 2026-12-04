@@ -20,8 +20,8 @@
 
 ## Проверки
 
-- `npm test` — 2 теста Vitest, успешно.
-- `npm run test:e2e` — 1 Playwright Chromium test, успешно.
+- `npm test` — 6 тестов Vitest в 3 файлах, успешно: экспорт, паритет RU/EN, плейсхолдеры, использование ключей.
+- `npm run test:e2e` — 3 Playwright Chromium теста, успешно: landing, смена языка, открытие проекта и AI-настроек через mock Tauri IPC.
 - `cargo test --workspace --locked` — 64 core + 9 Tauri = 73 теста, успешно.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings` — успешно.
 - `cargo fmt --all -- --check` — успешно.
@@ -29,6 +29,8 @@
 - `npm run build` — успешно; Vite предупреждает о чанках > 500 КБ.
 - `npm run check:licenses` — успешно: 569 Cargo-пакетов и 112 npm-пакетов; MPL-2.0 baseline-предупреждения остаются.
 - `npm audit --omit=dev` — 0 уязвимостей.
+- `cargo audit` — уязвимостей не найдено; остались предупреждения об unmaintained `chrono`, `proc-macro-error`, `zbus_names`/`zvariant` и unsound `glib` в Linux-графе Tauri, плюс yanked `sha2`/`pin-project-lite` были обновлены до `0.11.3`/`0.2.19`.
+- `scripts/smoke-native.ps1` добавлен для запуска release-бинарника и снятия памяти без ручного участия.
 - `npx tauri build --no-bundle` — release-бинарник Windows собран.
 - `npx tauri build` — Windows MSI и NSIS собраны:
   - MSI: `T Workspace_0.1.0_x64_en-US.msi`, 9,50 МиБ;

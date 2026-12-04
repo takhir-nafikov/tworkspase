@@ -34,6 +34,8 @@ npm run tauri dev
 ```sh
 npm test          # Vitest
 npm run test:e2e  # Playwright Chromium
+cargo audit       # RustSec-предупреждения
+powershell -File scripts/smoke-native.ps1  # release smoke + память
 ```
 
 Windows-установщики собираются командой `npm run build:release` после установки WiX/NSIS, которые Tauri скачивает при первом запуске.

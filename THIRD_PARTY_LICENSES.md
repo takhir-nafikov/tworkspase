@@ -33,7 +33,7 @@ Versions are pinned in `Cargo.lock` and `package-lock.json`. `rusqlite` uses `de
 | Component | Version | License | Use |
 | --- | --- | --- | --- |
 | `reqwest` | 0.13.5 | MIT OR Apache-2.0 | Official Google Translate and DeepL HTTP APIs; default features disabled, `json`, `rustls`, and `system-proxy` enabled; redirects disabled in provider clients |
-| `sha2` | 0.11.2 | MIT OR Apache-2.0 | SHA-256 for document revisions and translation-cache keys |
+| `sha2` | 0.11.3 | MIT OR Apache-2.0 | SHA-256 for document revisions and translation-cache keys |
 | `tokio` | 1.54.1 | MIT | Already pulled by Tauri/Reqwest and used by Tauri's runtime; no direct Tokio dependency added |
 | `rustls` | 0.23.46 | Apache-2.0 OR ISC OR MIT | TLS implementation selected by Reqwest's `rustls` feature |
 | `aws-lc-sys` / AWS-LC | 0.47.0 / 1.19.0 | ISC, Apache-2.0, MIT, BSD-3-Clause, MIT-0 alternatives | Cryptographic backend selected by Reqwest's Rustls feature; package metadata lists component licenses |

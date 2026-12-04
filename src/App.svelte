@@ -1693,8 +1693,8 @@
     if (code === 'history_empty_diff') return t('historyEmptyDiff');
     if (code === 'history_conflict') return t('historyConflict');
     if (code === 'history_invalid_document' || code === 'history_text_required') return t('historyTranslationsOnly');
-    if (code === 'history_link_self') return t('historyLinkSelf');
-    if (code === 'history_link_exists') return t('historyLinkExists');
+    if (code === 'history_link_self') return t('linkSelf');
+    if (code === 'history_link_exists') return t('linkExists');
     if (code === 'history_chain_corrupt' || code === 'history_invalid_version') return t('historyChainError');
     return t('historyError');
   }

@@ -3,5 +3,5 @@
   "identifier": "main-capability",
   "description": "Basic app access and the native directory picker.",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open"]
+  "permissions": ["core:default", "core:window:allow-close", "dialog:allow-open"]
 }

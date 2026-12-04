@@ -26,12 +26,19 @@ use tworkspace_core::settings::{
     GlobalSettings, ProjectSettings,
 };
 mod ai_commands;
+mod history_commands;
 mod secrets;
 mod translation_commands;
 use ai_commands::{
     ai_cache_clear, ai_key_delete, ai_key_set, ai_key_status, ai_test_connection,
     ai_validate_prompt, cancel_ai_translation, start_ai_proofreading, start_ai_translation,
     AiTasks,
+};
+use history_commands::{
+    history_all_links, history_block_links, history_create_link, history_create_version,
+    history_create_versions, history_delete_link, history_document_links, history_link_target,
+    history_list_versions, history_pending_documents, history_rebuild_links,
+    history_restore_version, history_sync_documents, history_update_block_link, history_verify,
 };
 use secrets::AiSecrets;
 use translation_commands::{
@@ -511,6 +518,21 @@ pub fn run() {
             start_ai_proofreading,
             cancel_ai_translation,
             diff_text,
+            history_sync_documents,
+            history_list_versions,
+            history_create_version,
+            history_restore_version,
+            history_pending_documents,
+            history_create_versions,
+            history_verify,
+            history_document_links,
+            history_all_links,
+            history_create_link,
+            history_delete_link,
+            history_block_links,
+            history_update_block_link,
+            history_link_target,
+            history_rebuild_links,
             ai_test_connection,
             ai_cache_clear,
             ai_key_set,

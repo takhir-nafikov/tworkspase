@@ -4953,6 +4953,7 @@ dependencies = [
  "sha2 0.11.2",
  "similar",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

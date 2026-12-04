@@ -66,3 +66,11 @@ AI requests use the existing `reqwest`/`rustls` stack. No new HTTP client depend
 | `bstr` | 1.14.0 | MIT OR Apache-2.0 | Transitive dependency of `similar` |
 
 Versions are pinned in `Cargo.lock`. The diff is built in Rust and returned to the frontend as UTF-16 offsets; the frontend applies only selected changes through a CodeMirror transaction. Diff and undo behavior are described in ADR-0006 and the Stage 7 report. This remains a targeted notice, not a complete audit of the final artifact.
+
+## Stage 8 additions
+
+| Component | Version | License | Use |
+| --- | --- | --- | --- |
+| `uuid` | 1.29.3 | Apache-2.0 OR MIT | Stable UUIDs for documents, versions and links |
+
+`uuid` declares Rust 1.89; CI uses Rust stable. Versions are pinned in `Cargo.lock`. History and links are stored in the project-local `.workspace/history.sqlite`; the schema and limitations are described in ADR-0007 and the Stage 8 report. This remains a targeted notice, not a complete audit of the final artifact.

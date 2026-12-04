@@ -2,10 +2,11 @@
   import { onMount, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { open as openNativeDialog } from '@tauri-apps/plugin-dialog';
   import { createDockview, themeDark, themeLight, type IContentRenderer, type GroupPanelPartInitParameters } from 'dockview';
   import { EditorView, basicSetup } from 'codemirror';
-  import { StateEffect } from '@codemirror/state';
+  import { StateEffect, StateField } from '@codemirror/state';
   import { Decoration, ViewPlugin, type DecorationSet } from '@codemirror/view';
   import { markdown } from '@codemirror/lang-markdown';
   import { translate, type Locale, type MessageKey, type Translate } from './i18n';
@@ -89,8 +90,37 @@
   let proofreadingDocLength = 0;
   let proofreadingPath = '';
   let activeEditorView: EditorView | undefined;
-  let activeEditorPath = '';
+  let activeEditorPath = $state('');
   let selectedRange = $state<{ from: number; to: number } | null>(null);
+  let historyOpen = $state(false);
+  let historyPath = $state('');
+  let historyVersions = $state<VersionSummary[]>([]);
+  let historySelectedVersionId = $state('');
+  let historyComment = $state('');
+  let historyBusy = $state(false);
+  let historyError = $state('');
+  let historyNotice = $state('');
+  let linkDialogOpen = $state(false);
+  let linkPath = $state('');
+  let links = $state<DocumentLink[]>([]);
+  let linkCandidates = $state<string[]>([]);
+  let linkTargetPath = $state('');
+  let linkBusy = $state(false);
+  let linkError = $state('');
+  let linkNotice = $state('');
+  let selectedLinkId = $state('');
+  let linkBlocks = $state<BlockLink[]>([]);
+  let historyExitOpen = $state(false);
+  let historyExitPending = $state<PendingHistoryDocument[]>([]);
+  let historyExitComment = $state('');
+  let historyExitRemember = $state(false);
+  let historyExitBusy = $state(false);
+  let historyExitError = $state('');
+  let historyExitPolicy = $state<HistoryExitPolicy>('ask');
+  let allowWindowClose = false;
+  let linkHoverTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastLinkKey = '';
+  const linkedPaths = new Set<string>();
   let translationLanguages = $state<Array<{ code: string; name: string }>>([]);
   let translationBlockSize = $state(4000);
   let translationInterval = $state(1000);
@@ -126,6 +156,20 @@
   const dictionaryHighlightEffect = StateEffect.define<number>();
   const dictionaryMatchesEffect = StateEffect.define<DictionaryTextMatch[]>();
   const dictionaryEditors = new Set<EditorView>();
+  const documentPanels = new Set<DocumentPanel>();
+  const linkHighlightEffect = StateEffect.define<{ from: number; to: number } | null>();
+  const linkHighlightField = StateField.define<DecorationSet>({
+    create: () => Decoration.none,
+    update(value, transaction) {
+      for (const effect of transaction.effects) {
+        if (!effect.is(linkHighlightEffect)) continue;
+        const range = effect.value;
+        return range ? Decoration.set([Decoration.mark({ class: 'linked-paragraph-highlight' }).range(range.from, range.to)]) : Decoration.none;
+      }
+      return value.map(transaction.changes);
+    },
+    provide: (field) => EditorView.decorations.from(field),
+  });
   let entries = $state<ProjectEntry[]>([]);
   let expandedFolders = $state<Record<string, boolean>>({ originals: true, translations: true, exports: true });
   let documentStatus = $state('');
@@ -146,7 +190,14 @@
   type AiEvent = { task_id: string; status: string; delta: string | null; text: string | null; error_code: string | null; retry_after_seconds: number | null; cached: boolean };
   type TextChange = { id: number; old_start: number; old_end: number; old_text: string; new_text: string };
   type GlobalSettings = { schema_version: number; locale: Locale; theme: 'system' | 'light' | 'dark'; recent_projects: string[]; libretranslate_url: string; local_translators?: LocalTranslatorConfig[]; ai_providers?: AiProviderConfig[] };
-  type ProjectSettings = { schema_version: number; reader_font_size_px: number | null; ai_prompts?: AiPromptTemplate[] };
+  type HistoryExitPolicy = 'ask' | 'always' | 'never';
+  type ProjectSettings = { schema_version: number; reader_font_size_px: number | null; ai_prompts?: AiPromptTemplate[]; history_exit_policy?: HistoryExitPolicy };
+  type DocumentRecord = { id: string; relative_path: string; status: string; created_unix_ms: number; updated_unix_ms: number };
+  type VersionSummary = { id: string; document_id: string; parent_id: string | null; comment: string; created_unix_ms: number; content_hash: string; is_base: boolean; changes: TextChange[] };
+  type PendingHistoryDocument = { relative_path: string; document_id: string; added: number; removed: number };
+  type DocumentLink = { id: string; source_document_id: string; target_document_id: string; source_path: string; target_path: string; created_unix_ms: number };
+  type BlockLink = { id: number; link_id: string; source_start: number; source_end: number; target_start: number; target_end: number; confidence: number; origin: string };
+  type LinkTarget = { target_path: string; target_start: number; target_end: number; confidence: number; origin: string };
   type ProjectEntry = { relative_path: string; name: string; directory: boolean };
   type RecoveryDraft = { relative_path: string; content: string; saved_unix_ms: number };
   type WorkspaceSession = { schema_version: number; layout: Record<string, unknown> | null };
@@ -507,6 +558,7 @@
     };
 
     init(parameters: GroupPanelPartInitParameters) {
+      documentPanels.add(this);
       this.api = parameters.api;
       this.element.className = 'document-panel document-panel--universal';
       const toolbar = document.createElement('div');
@@ -618,11 +670,42 @@
 
     dispose() {
       this.disposed = true;
+      documentPanels.delete(this);
       window.removeEventListener('tworkspace-locale-change', this.onLocaleChange);
       void this.flushRecovery();
       this.clearTimers();
       this.destroyEditor();
       this.disposeViewersLater();
+    }
+
+    panelPath() {
+      return this.path ?? '';
+    }
+
+    async flushSave() {
+      if (this.dirty && !this.failedConflict) await this.saveNow();
+    }
+
+    hasUnsavedChanges() {
+      return this.dirty || this.failedConflict;
+    }
+
+    async refreshFromDisk() {
+      if (!this.path || !this.editable) return;
+      await this.reloadFromDisk();
+    }
+
+    highlightLink(from: number, to: number) {
+      if (!this.editor) return;
+      const length = this.editor.state.doc.length;
+      const safeFrom = Math.max(0, Math.min(from, length));
+      const safeTo = Math.max(0, Math.min(to, length));
+      if (safeFrom >= safeTo) return;
+      this.editor.dispatch({ effects: linkHighlightEffect.of({ from: safeFrom, to: safeTo }) });
+    }
+
+    clearLinkHighlight() {
+      this.editor?.dispatch({ effects: linkHighlightEffect.of(null) });
     }
 
     private readonly toggleMode = () => {
@@ -863,6 +946,7 @@
           extensions: [
             basicSetup,
             dictionaryHighlightPlugin,
+            linkHighlightField,
             ...(path.toLowerCase().endsWith('.txt') ? [] : [markdown()]),
             EditorView.updateListener.of((update) => {
               if (update.docChanged && this.editable) this.onDocumentChanged();
@@ -919,6 +1003,15 @@
                 };
                 event.preventDefault();
                 return true;
+              },
+              mousemove: (event, view) => {
+                const position = view.posAtCoords({ x: event.clientX, y: event.clientY });
+                if (position !== null) scheduleLinkHighlight(this.path ?? '', position);
+                return false;
+              },
+              mouseleave: () => {
+                clearAllLinkHighlights();
+                return false;
               },
             }),
           ],
@@ -1188,7 +1281,7 @@
 
   async function persistProjectSettings() {
     if (!projectSummary) return;
-    const settings: ProjectSettings = { schema_version: 1, reader_font_size_px: projectReaderFontSize, ai_prompts: aiPrompts };
+    const settings: ProjectSettings = { schema_version: 1, reader_font_size_px: projectReaderFontSize, ai_prompts: aiPrompts, history_exit_policy: historyExitPolicy };
     await invoke('set_project_settings', { projectPath: projectSummary.path, settings });
   }
 
@@ -1198,11 +1291,13 @@
       const settings = await invoke<ProjectSettings>('get_project_settings', { projectPath: projectSummary.path });
       projectReaderFontSize = settings.reader_font_size_px ?? null;
       aiPrompts = settings.ai_prompts ?? [];
+      historyExitPolicy = settings.history_exit_policy ?? 'ask';
       if (aiPrompts.length) selectAiPrompt(aiPrompts[0].id);
       else { selectedAiPromptId = ''; aiPromptDraft = defaultAiPrompt(); }
     } catch {
       aiPrompts = [];
       projectReaderFontSize = null;
+      historyExitPolicy = 'ask';
     }
   }
 
@@ -1578,6 +1673,294 @@
     proofreadingOpen = false;
     proofreadingBusy = false;
     documentStatus = t('proofreadingApplied');
+  }
+
+  function isTextPath(path: string) {
+    return /\.(md|markdown|txt)$/i.test(path);
+  }
+
+  function isHistoryPath(path: string) {
+    return path.startsWith('translations/') && isTextPath(path);
+  }
+
+  function historyErrorText(error: unknown) {
+    const code = String(error).split(':')[0];
+    if (code === 'history_empty_diff') return t('historyEmptyDiff');
+    if (code === 'history_conflict') return t('historyConflict');
+    if (code === 'history_invalid_document' || code === 'history_text_required') return t('historyTranslationsOnly');
+    if (code === 'history_link_self') return t('historyLinkSelf');
+    if (code === 'history_link_exists') return t('historyLinkExists');
+    if (code === 'history_chain_corrupt' || code === 'history_invalid_version') return t('historyChainError');
+    return t('historyError');
+  }
+
+  function historyDate(value: number) {
+    return new Date(value).toLocaleString(locale === 'ru' ? 'ru-RU' : 'en-US');
+  }
+
+  function selectedHistoryVersion() {
+    return historyVersions.find((version) => version.id === historySelectedVersionId);
+  }
+
+  async function loadHistoryVersions() {
+    if (!projectSummary || !historyPath) return;
+    try {
+      historyVersions = await invoke<VersionSummary[]>('history_list_versions', { projectPath: projectSummary.path, relativePath: historyPath });
+      if (!historyVersions.some((version) => version.id === historySelectedVersionId)) {
+        historySelectedVersionId = historyVersions[0]?.id ?? '';
+      }
+    } catch (error) {
+      historyError = historyErrorText(error);
+    }
+  }
+
+  function openHistory() {
+    const path = activeEditorPath || selectedDocumentPath;
+    if (!isHistoryPath(path)) { documentStatus = t('historyTranslationsOnly'); return; }
+    historyPath = path;
+    historyOpen = true;
+    historySelectedVersionId = '';
+    historyComment = '';
+    historyError = '';
+    historyNotice = '';
+    void loadHistoryVersions();
+  }
+
+  async function createHistoryVersion() {
+    if (!projectSummary || !historyPath) return;
+    historyBusy = true;
+    historyError = '';
+    historyNotice = '';
+    try {
+      const panel = findDocumentPanel(historyPath);
+      await panel?.flushSave();
+      if (panel?.hasUnsavedChanges()) { historyError = t('historyUnsaved'); return; }
+      await invoke('history_create_version', { projectPath: projectSummary.path, relativePath: historyPath, comment: historyComment });
+      historyComment = '';
+      historyNotice = t('historyVersionCreated');
+      await loadHistoryVersions();
+    } catch (error) { historyError = historyErrorText(error); }
+    finally { historyBusy = false; }
+  }
+
+  function refreshDocumentPanel(path: string) {
+    for (const panel of documentPanels) {
+      if (panel.panelPath() === path) void panel.refreshFromDisk();
+    }
+  }
+
+  async function restoreHistoryVersion(version: VersionSummary) {
+    if (!projectSummary || !historyPath) return;
+    historyBusy = true;
+    historyError = '';
+    historyNotice = '';
+    try {
+      const panel = findDocumentPanel(historyPath);
+      await panel?.flushSave();
+      if (panel?.hasUnsavedChanges()) { historyError = t('historyUnsaved'); return; }
+      const result = await invoke<RestoreResult>('history_restore_version', { projectPath: projectSummary.path, relativePath: historyPath, versionId: version.id });
+      historyNotice = result.changed ? t('historyRestored') : t('historyAlreadyCurrent');
+      refreshDocumentPanel(historyPath);
+      await loadHistoryVersions();
+    } catch (error) { historyError = historyErrorText(error); }
+    finally { historyBusy = false; }
+  }
+
+  function findDocumentPanel(path: string) {
+    for (const panel of documentPanels) {
+      if (panel.panelPath() === path) return panel;
+    }
+    return undefined;
+  }
+
+  function clearAllLinkHighlights() {
+    for (const panel of documentPanels) panel.clearLinkHighlight();
+  }
+
+  async function loadAllLinks() {
+    if (!projectSummary) return;
+    try {
+      const all = await invoke<DocumentLink[]>('history_all_links', { projectPath: projectSummary.path });
+      linkedPaths.clear();
+      for (const link of all) {
+        linkedPaths.add(link.source_path);
+        linkedPaths.add(link.target_path);
+      }
+    } catch { linkedPaths.clear(); }
+  }
+
+  function scheduleLinkHighlight(path: string, position: number) {
+    if (!projectSummary || !path || !linkedPaths.has(path)) { clearAllLinkHighlights(); return; }
+    const key = `${path}:${position}`;
+    if (key === lastLinkKey) return;
+    lastLinkKey = key;
+    if (linkHoverTimer) clearTimeout(linkHoverTimer);
+    linkHoverTimer = setTimeout(() => {
+      void invoke<LinkTarget | null>('history_link_target', { projectPath: projectSummary!.path, relativePath: path, position }).then((target) => {
+        clearAllLinkHighlights();
+        if (!target) return;
+        findDocumentPanel(target.target_path)?.highlightLink(target.target_start, target.target_end);
+      }).catch(() => clearAllLinkHighlights());
+    }, 140);
+  }
+
+  function openLinkDialog() {
+    const path = activeEditorPath || selectedDocumentPath;
+    if (!projectSummary || !isTextPath(path)) { documentStatus = t('historyTextOnly'); return; }
+    linkPath = path;
+    linkTargetPath = '';
+    linkDialogOpen = true;
+    linkError = '';
+    linkNotice = '';
+    selectedLinkId = '';
+    linkBlocks = [];
+    void loadLinks();
+  }
+
+  async function loadLinks() {
+    if (!projectSummary || !linkPath) return;
+    try {
+      links = await invoke<DocumentLink[]>('history_document_links', { projectPath: projectSummary.path, relativePath: linkPath });
+      if (!links.some((link) => link.id === selectedLinkId)) selectedLinkId = links[0]?.id ?? '';
+      linkCandidates = entries
+        .filter((entry) => !entry.directory && isTextPath(entry.relative_path) && entry.relative_path !== linkPath)
+        .map((entry) => entry.relative_path);
+      if (selectedLinkId) await loadLinkBlocks();
+      else linkBlocks = [];
+    } catch (error) { linkError = historyErrorText(error); }
+  }
+
+  async function createLink() {
+    if (!projectSummary || !linkPath || !linkTargetPath) return;
+    linkBusy = true;
+    linkError = '';
+    try {
+      const link = await invoke<DocumentLink>('history_create_link', { projectPath: projectSummary.path, sourcePath: linkPath, targetPath: linkTargetPath });
+      selectedLinkId = link.id;
+      linkTargetPath = '';
+      linkNotice = t('linkCreated');
+      await loadAllLinks();
+      await loadLinks();
+    } catch (error) { linkError = historyErrorText(error); }
+    finally { linkBusy = false; }
+  }
+
+  async function deleteLink(link: DocumentLink) {
+    if (!projectSummary) return;
+    try {
+      await invoke('history_delete_link', { projectPath: projectSummary.path, linkId: link.id });
+      if (selectedLinkId === link.id) selectedLinkId = '';
+      await loadAllLinks();
+      await loadLinks();
+    } catch (error) { linkError = historyErrorText(error); }
+  }
+
+  async function selectLink(link: DocumentLink) {
+    selectedLinkId = link.id;
+    await loadLinkBlocks();
+  }
+
+  async function loadLinkBlocks() {
+    if (!projectSummary || !selectedLinkId) { linkBlocks = []; return; }
+    try { linkBlocks = await invoke<BlockLink[]>('history_block_links', { projectPath: projectSummary.path, linkId: selectedLinkId }); }
+    catch (error) { linkError = historyErrorText(error); }
+  }
+
+  async function correctBlock(block: BlockLink) {
+    if (!projectSummary) return;
+    const link = links.find((item) => item.id === selectedLinkId);
+    if (!link) return;
+    if (activeEditorPath !== link.target_path || !selectedRange) {
+      linkError = t('linkSelectTarget');
+      return;
+    }
+    try {
+      await invoke('history_update_block_link', {
+        projectPath: projectSummary.path,
+        blockId: block.id,
+        targetStart: selectedRange.from,
+        targetEnd: selectedRange.to,
+      });
+      linkNotice = t('linkBlockUpdated');
+      await loadLinkBlocks();
+    } catch (error) { linkError = historyErrorText(error); }
+  }
+
+  async function handleWindowClose(appWindow: ReturnType<typeof getCurrentWindow>) {
+    if (!projectSummary) { allowWindowClose = true; await appWindow.close(); return; }
+    await Promise.all([...documentPanels].map((panel) => panel.flushSave().catch(() => undefined)));
+    if ([...documentPanels].some((panel) => panel.hasUnsavedChanges())) {
+      historyExitPending = [];
+      historyExitError = t('historyUnsaved');
+      historyExitOpen = true;
+      return;
+    }
+    if (historyExitPolicy === 'never') { allowWindowClose = true; await appWindow.close(); return; }
+    try {
+      const pending = await invoke<PendingHistoryDocument[]>('history_pending_documents', { projectPath: projectSummary.path });
+      if (!pending.length) { allowWindowClose = true; await appWindow.close(); return; }
+      historyExitPending = pending;
+      historyExitComment = '';
+      historyExitRemember = false;
+      historyExitError = '';
+      if (historyExitPolicy === 'always') {
+        try {
+          await invoke('history_create_versions', { projectPath: projectSummary.path, relativePaths: pending.map((item) => item.relative_path), comment: '' });
+          allowWindowClose = true;
+          await appWindow.close();
+        } catch (error) {
+          historyExitError = historyErrorText(error);
+          historyExitOpen = true;
+        }
+        return;
+      }
+      historyExitOpen = true;
+    } catch (error) {
+      historyExitPending = [];
+      historyExitError = historyErrorText(error);
+      historyExitOpen = true;
+    }
+  }
+
+  async function rememberExitPolicy(policy: HistoryExitPolicy) {
+    historyExitPolicy = policy;
+    try { await persistProjectSettings(); }
+    catch (error) { historyExitError = historyErrorText(error); throw error; }
+  }
+
+  async function exitWithoutHistory() {
+    if (!projectSummary) return;
+    historyExitBusy = true;
+    try {
+      if (historyExitRemember) await rememberExitPolicy('never');
+      allowWindowClose = true;
+      await getCurrentWindow().close();
+    } catch { /* keep the window open */ }
+    finally { historyExitBusy = false; }
+  }
+
+  async function createHistoryAndExit() {
+    if (!projectSummary) return;
+    historyExitBusy = true;
+    historyExitError = '';
+    try {
+      await invoke('history_create_versions', {
+        projectPath: projectSummary.path,
+        relativePaths: historyExitPending.map((item) => item.relative_path),
+        comment: historyExitComment,
+      });
+      if (historyExitRemember) await rememberExitPolicy('always');
+      allowWindowClose = true;
+      await getCurrentWindow().close();
+    } catch (error) {
+      historyExitError = historyErrorText(error);
+    } finally { historyExitBusy = false; }
+  }
+
+  function cancelHistoryExit() {
+    historyExitOpen = false;
+    historyExitBusy = false;
+    historyExitError = '';
   }
 
   async function loadSettings() {
@@ -1956,6 +2339,7 @@
     projectSummary = summary;
     await loadSettings();
     await loadProjectSettings();
+    await loadAllLinks();
     await refreshProjectTree();
     await refreshDictionaryHighlights().catch(() => { dictionaryHighlightEntries = []; });
     const session = await invoke<WorkspaceSession>('get_workspace_session', { projectPath: summary.path }).catch(() => null);
@@ -2029,6 +2413,13 @@
     void loadSettings();
     applyTheme();
     let disposed = false;
+    let unlistenClose: UnlistenFn | undefined;
+    const appWindow = getCurrentWindow();
+    void appWindow.onCloseRequested((event) => {
+      if (allowWindowClose || !projectSummary) return;
+      event.preventDefault();
+      void handleWindowClose(appWindow);
+    }).then((unlisten) => { if (disposed) unlisten(); else unlistenClose = unlisten; });
     void listen<TranslationEvent>('translation-task', (event) => {
       const payload = event.payload;
       if (payload.task_id === translationTaskId) {
@@ -2093,6 +2484,8 @@
       disposed = true;
       unlistenTranslation?.();
       unlistenAi?.();
+      unlistenClose?.();
+      if (linkHoverTimer) clearTimeout(linkHoverTimer);
       media.removeEventListener('change', onThemeChange);
       if (treeRefreshTimer) clearInterval(treeRefreshTimer);
       if (sessionSaveTimer) clearTimeout(sessionSaveTimer);
@@ -2143,7 +2536,7 @@
         <div class="rail-footer"><span class="status-dot"></span> {t('localPrototype')}</div>
       </aside>
       <section class="work-area" aria-label={t('workspace')}>
-        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={() => void openDictionary(selectedText)}>{t('dictionaryAddSelection')}</button><button class="toolbar-action" onclick={() => openTranslation('selection')} disabled={!selectedText.trim()}>{t('translateSelection')}</button><button class="toolbar-action" onclick={() => openAiTranslation()} disabled={!selectedText.trim() || !aiProviders.length}>{t('aiTranslate')}</button><button class="toolbar-action" onclick={openProofreading} disabled={!selectedText.trim() || !aiProviders.length}>{t('aiProofreading')}</button><button class="toolbar-action" onclick={openAiSettings}>{t('aiOpenSettings')}</button><button class="toolbar-action" onclick={() => openTranslation('document')} disabled={!/\.(md|markdown|txt)$/i.test(selectedDocumentPath)}>{t('translateDocument')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
+        <div class="work-toolbar"><div><span class="toolbar-caption">{t('workspace')}</span><span class="toolbar-separator">/</span><span>{projectSummary.manifest.name}</span></div><button class="toolbar-action" onclick={() => void openDictionary(selectedText)}>{t('dictionaryAddSelection')}</button><button class="toolbar-action" onclick={() => openTranslation('selection')} disabled={!selectedText.trim()}>{t('translateSelection')}</button><button class="toolbar-action" onclick={() => openAiTranslation()} disabled={!selectedText.trim() || !aiProviders.length}>{t('aiTranslate')}</button><button class="toolbar-action" onclick={openProofreading} disabled={!selectedText.trim() || !aiProviders.length}>{t('aiProofreading')}</button><button class="toolbar-action" onclick={openAiSettings}>{t('aiOpenSettings')}</button><button class="toolbar-action" onclick={openHistory} disabled={!isHistoryPath(activeEditorPath || selectedDocumentPath)}>{t('historyButton')}</button><button class="toolbar-action" onclick={openLinkDialog} disabled={!isTextPath(activeEditorPath || selectedDocumentPath)}>{t('linkButton')}</button><button class="toolbar-action" onclick={() => openTranslation('document')} disabled={!/\.(md|markdown|txt)$/i.test(selectedDocumentPath)}>{t('translateDocument')}</button><button class="toolbar-action" onclick={createMarkdown}>{t('newMarkdown')}</button><button class="toolbar-action" onclick={() => addPanel(undefined, 'read')}>{t('newDocumentTab')}</button></div>
         <div class="dock-host" bind:this={dockHost}></div>
         <footer class="statusbar"><span class="saved-indicator"><span class="status-dot"></span>{documentStatus || t('sessionAutosaved')}</span><span>{t('stage')}</span></footer>
       </section>
@@ -2233,6 +2626,109 @@
           {:else}
             <button class="toolbar-action toolbar-action--primary" onclick={() => void createAndStartFullTranslation()} disabled={!selectedDocumentPath || (translationProvider !== 'libretranslate' && !translationApiKey.trim())}>{t('translationStart')}</button>
           {/if}
+        </div>
+      </dialog>
+    </div>
+  {/if}
+  {#if historyOpen}
+    <div class="modal-backdrop">
+      <dialog open class="export-dialog history-dialog" aria-labelledby="history-title" onkeydown={(event) => { if (event.key === 'Escape') historyOpen = false; }}>
+        <div class="translation-heading"><h2 id="history-title">{t('historyTitle')}</h2><button class="toolbar-action" type="button" onclick={() => historyOpen = false}>{t('historyClose')}</button></div>
+        <p class="translation-source-path">{historyPath}</p>
+        <label><span>{t('historyExitPolicy')}</span><select bind:value={historyExitPolicy} onchange={() => void persistProjectSettings()}><option value="ask">{t('historyExitPolicyAsk')}</option><option value="always">{t('historyExitPolicyAlways')}</option><option value="never">{t('historyExitPolicyNever')}</option></select></label>
+        <div class="translation-fields">
+          <label><span>{t('historyComment')}</span><input bind:value={historyComment} maxlength="2000" /></label>
+          <button class="toolbar-action" type="button" onclick={() => void createHistoryVersion()} disabled={historyBusy}>{t('historyCreate')}</button>
+        </div>
+        {#if historyError}<p class="project-error" role="alert">{historyError}</p>{/if}
+        {#if historyNotice}<p class="translation-notice" role="status">{historyNotice}</p>{/if}
+        {#if historyVersions.length}
+          <div class="history-version-list">
+            {#each historyVersions as version (version.id)}
+              <div class:history-version--selected={historySelectedVersionId === version.id} class="history-version">
+                <button type="button" class="history-version-main" onclick={() => historySelectedVersionId = version.id}>
+                  <strong>{version.is_base ? t('historyBase') : (version.comment || historyDate(version.created_unix_ms))}</strong>
+                  <span>{historyDate(version.created_unix_ms)} · {t('historyChanges').replace('{count}', String(version.changes.length))}</span>
+                </button>
+                <button class="toolbar-action" type="button" onclick={() => void restoreHistoryVersion(version)} disabled={historyBusy}>{t('historyRestore')}</button>
+              </div>
+            {/each}
+          </div>
+          {@const selected = selectedHistoryVersion()}
+          {#if selected && selected.changes.length}
+            <div class="history-diff">
+              {#each selected.changes as change (change.id)}
+                <div class="proofreading-line proofreading-line--old"><span>{t('proofreadingOld')}:</span><pre>{change.old_text || '∅'}</pre></div>
+                <div class="proofreading-line proofreading-line--new"><span>{t('proofreadingNew')}:</span><pre>{change.new_text || '∅'}</pre></div>
+              {/each}
+            </div>
+          {/if}
+        {:else}
+          <p class="translation-notice">{t('historyEmpty')}</p>
+        {/if}
+      </dialog>
+    </div>
+  {/if}
+  {#if linkDialogOpen}
+    <div class="modal-backdrop">
+      <dialog open class="export-dialog history-dialog" aria-labelledby="links-title" onkeydown={(event) => { if (event.key === 'Escape') linkDialogOpen = false; }}>
+        <div class="translation-heading"><h2 id="links-title">{t('linksTitle')}</h2><button class="toolbar-action" type="button" onclick={() => linkDialogOpen = false}>{t('historyClose')}</button></div>
+        <p class="translation-source-path">{linkPath}</p>
+        <div class="translation-fields">
+          <label><span>{t('linkTarget')}</span><select bind:value={linkTargetPath}><option value="">—</option>{#each linkCandidates as candidate (candidate)}<option value={candidate}>{candidate}</option>{/each}</select></label>
+          <button class="toolbar-action" type="button" onclick={() => void createLink()} disabled={!linkTargetPath || linkBusy}>{t('linkCreate')}</button>
+        </div>
+        {#if linkError}<p class="project-error" role="alert">{linkError}</p>{/if}
+        {#if linkNotice}<p class="translation-notice" role="status">{linkNotice}</p>{/if}
+        {#if links.length}
+          <div class="history-version-list">
+            {#each links as link (link.id)}
+              <div class:history-version--selected={selectedLinkId === link.id} class="history-version">
+                <button type="button" class="history-version-main" onclick={() => void selectLink(link)}>
+                  <strong>{link.source_path}</strong>
+                  <span>→ {link.target_path}</span>
+                </button>
+                <button class="toolbar-action" type="button" onclick={() => void deleteLink(link)}>{t('linkDelete')}</button>
+              </div>
+            {/each}
+          </div>
+          {#if selectedLinkId && linkBlocks.length}
+            <h3>{t('linkBlocks')}</h3>
+            <div class="history-diff">
+              {#each linkBlocks as block (block.id)}
+                <div class="link-block-row">
+                  <span>{block.source_start}–{block.source_end} → {block.target_start}–{block.target_end}</span>
+                  <span>{t('linkConfidence')}: {block.confidence.toFixed(2)} ({block.origin === 'manual' ? t('linkManual') : block.confidence >= 1 ? t('linkExact') : t('linkUncertain')})</span>
+                  <button class="toolbar-action" type="button" onclick={() => void correctBlock(block)}>{t('linkCorrection')}</button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {:else}
+          <p class="translation-notice">{t('linkNoLinks')}</p>
+        {/if}
+      </dialog>
+    </div>
+  {/if}
+  {#if historyExitOpen}
+    <div class="modal-backdrop">
+      <dialog open class="export-dialog history-dialog" aria-labelledby="history-exit-title" onkeydown={(event) => { if (event.key === 'Escape' && !historyExitBusy) cancelHistoryExit(); }}>
+        <div class="translation-heading"><h2 id="history-exit-title">{t('historyExitTitle')}</h2></div>
+        {#if historyExitError}<p class="project-error" role="alert">{historyExitError}</p>{/if}
+        {#if historyExitPending.length}
+          <p class="translation-notice">{t('historyExitChanged')}</p>
+          <div class="history-pending-list">
+            {#each historyExitPending as item (item.relative_path)}
+              <div class="history-pending-row"><span>{item.relative_path}</span><span>+{item.added} / -{item.removed}</span></div>
+            {/each}
+          </div>
+        {/if}
+        <label class="translation-fields"><span>{t('historyComment')}</span><input bind:value={historyExitComment} maxlength="2000" /></label>
+        <label class="translation-force"><input type="checkbox" bind:checked={historyExitRemember} />{t('historyExitRemember')}</label>
+        <div class="export-dialog-actions">
+          <button class="toolbar-action" type="button" onclick={cancelHistoryExit} disabled={historyExitBusy}>{t('historyExitCancel')}</button>
+          <button class="toolbar-action" type="button" onclick={() => void exitWithoutHistory()} disabled={historyExitBusy}>{t('historyExitWithout')}</button>
+          <button class="toolbar-action toolbar-action--primary" type="button" onclick={() => void createHistoryAndExit()} disabled={historyExitBusy || !historyExitPending.length}>{t('historyExitCreate')}</button>
         </div>
       </dialog>
     </div>

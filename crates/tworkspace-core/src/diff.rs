@@ -81,9 +81,39 @@ pub fn line_changes(original: &str, revised: &str) -> Result<Vec<TextChange>, Di
     Ok(changes)
 }
 
+fn byte_index(text: &str, utf16_offset: usize) -> Option<usize> {
+    let mut offset = 0;
+    for (index, character) in text.char_indices() {
+        if offset == utf16_offset {
+            return Some(index);
+        }
+        if offset > utf16_offset {
+            return None;
+        }
+        offset += character.len_utf16();
+    }
+    (offset == utf16_offset).then_some(text.len())
+}
+
+/// Applies all changes to the original text. Changes must not overlap.
+pub fn apply_all(original: &str, changes: &[TextChange]) -> Option<String> {
+    let mut result = original.to_string();
+    let mut ordered = changes.to_vec();
+    ordered.sort_by_key(|left| std::cmp::Reverse(left.old_start));
+    for change in ordered {
+        let from = byte_index(&result, change.old_start)?;
+        let to = byte_index(&result, change.old_end)?;
+        if from > to || to > result.len() {
+            return None;
+        }
+        result.replace_range(from..to, &change.new_text);
+    }
+    Some(result)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{line_changes, TextChange};
+    use super::{apply_all, line_changes, TextChange};
 
     fn change(
         id: usize,
@@ -137,30 +167,13 @@ mod tests {
         assert!(line_changes("", "").unwrap().is_empty());
     }
 
-    fn byte_index(text: &str, utf16_offset: usize) -> usize {
-        let mut offset = 0;
-        for (index, character) in text.char_indices() {
-            if offset >= utf16_offset {
-                return index;
-            }
-            offset += character.len_utf16();
-        }
-        text.len()
-    }
-
     fn apply_selected(original: &str, changes: &[TextChange], selected: &[usize]) -> String {
-        let mut result = original.to_string();
-        let mut selected = changes
+        let selected = changes
             .iter()
             .filter(|change| selected.contains(&change.id))
+            .cloned()
             .collect::<Vec<_>>();
-        selected.sort_by_key(|change| std::cmp::Reverse(change.old_start));
-        for change in selected {
-            let from = byte_index(&result, change.old_start);
-            let to = byte_index(&result, change.old_end);
-            result.replace_range(from..to, &change.new_text);
-        }
-        result
+        apply_all(original, &selected).unwrap()
     }
 
     #[test]

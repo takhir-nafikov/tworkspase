@@ -210,6 +210,22 @@ button { font: inherit; }
 .proofreading-line pre { min-width: 0; margin: 0; padding: 4px 6px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 4px; font: 11px/1.45 ui-monospace, Consolas, monospace; }
 .proofreading-line--old pre { background: color-mix(in srgb, #bd3434 8%, var(--surface)); }
 .proofreading-line--new pre { background: color-mix(in srgb, #2f8a5b 10%, var(--surface)); }
+.linked-paragraph-highlight { background: color-mix(in srgb, #e0a100 24%, transparent); border-radius: 3px; }
+.history-dialog { width: min(800px, 100%); overflow: auto; }
+.history-version-list { display: grid; gap: 5px; max-height: 250px; overflow: auto; }
+.history-version { display: flex; align-items: center; gap: 7px; padding: 6px; border: 1px solid var(--line); border-radius: 5px; }
+.history-version--selected { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 6%, var(--surface)); }
+.history-version-main { display: grid; min-width: 0; flex: 1; gap: 3px; padding: 0; color: var(--text); background: transparent; border: 0; text-align: left; font-size: 11px; }
+.history-version-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-version-main span { color: var(--muted); font-size: 10px; }
+.history-diff { display: grid; gap: 4px; max-height: 260px; overflow: auto; padding: 7px; border: 1px solid var(--line); border-radius: 5px; }
+.history-pending-list { display: grid; gap: 4px; max-height: 220px; overflow: auto; }
+.history-pending-row, .link-block-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 7px; border: 1px solid var(--line); border-radius: 4px; font-size: 11px; }
+.history-pending-row span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-pending-row span:last-child { flex: 0 0 auto; color: var(--muted); }
+.link-block-row { flex-wrap: wrap; }
+.link-block-row > span:first-child { font-family: ui-monospace, Consolas, monospace; }
+.link-block-row > span:nth-child(2) { color: var(--muted); font-size: 10px; }
 .export-dialog h3 { font-size: 12px; }
 .export-field { display: grid; gap: 5px; color: var(--muted); font-size: 11px; }
 .export-field input, .export-field select { min-width: 0; padding: 8px 9px; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; font: inherit; }

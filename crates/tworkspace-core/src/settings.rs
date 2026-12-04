@@ -1,4 +1,5 @@
 use crate::ai::{self, AiPromptTemplate, AiProviderConfig};
+use crate::history::HistoryExitPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -139,6 +140,8 @@ pub struct ProjectSettings {
     pub reader_font_size_px: Option<u8>,
     #[serde(default)]
     pub ai_prompts: Vec<AiPromptTemplate>,
+    #[serde(default)]
+    pub history_exit_policy: HistoryExitPolicy,
 }
 
 pub fn valid_project_settings(settings: &ProjectSettings) -> bool {
@@ -155,6 +158,7 @@ impl Default for ProjectSettings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             reader_font_size_px: None,
             ai_prompts: Vec::new(),
+            history_exit_policy: HistoryExitPolicy::default(),
         }
     }
 }
@@ -380,6 +384,7 @@ mod tests {
             schema_version: 1,
             reader_font_size_px: None,
             ai_prompts: vec![prompt.clone()],
+            history_exit_policy: Default::default(),
         };
         save_project_settings(&temp.0, &settings).unwrap();
         assert_eq!(load_project_settings(&temp.0).unwrap(), settings);

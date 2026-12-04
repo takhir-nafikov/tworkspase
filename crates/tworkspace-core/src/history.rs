@@ -483,7 +483,7 @@ pub fn create_version(
             if latest_content == content {
                 return Err(HistoryError::EmptyDiff);
             }
-            match diff::line_changes(&latest_content, &content) {
+            match diff::large_line_changes(&latest_content, &content) {
                 Ok(changes) if !changes.is_empty() => (
                     Some(latest.id),
                     None,
@@ -617,7 +617,7 @@ pub fn pending_documents(project_path: &Path) -> Result<Vec<PendingHistoryDocume
                 if latest_content == data.content {
                     continue;
                 }
-                match diff::line_changes(&latest_content, &data.content) {
+                match diff::large_line_changes(&latest_content, &data.content) {
                     Ok(changes) => (
                         changes
                             .iter()
@@ -994,15 +994,29 @@ pub fn verify_history(project_path: &Path, relative_path: &str) -> Result<bool, 
     let document = document_for_path(project_path, relative_path)?;
     let connection = open(project_path)?;
     let mut statement = connection
-        .prepare("SELECT id FROM document_versions WHERE document_id=?1 ORDER BY sequence")
+        .prepare("SELECT id, document_id, parent_id, base_content, diff_json, content_hash, comment, created_unix_ms FROM document_versions WHERE document_id=?1 ORDER BY sequence")
         .map_err(|_| HistoryError::Io)?;
-    let ids = statement
-        .query_map([document.id], |row| row.get::<_, String>(0))
+    let rows = statement
+        .query_map([document.id], version_row)
         .map_err(|_| HistoryError::Io)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| HistoryError::Io)?;
-    for id in ids {
-        if load_content(&connection, &id).is_err() {
+    let mut content: Option<String> = None;
+    for row in rows {
+        if let Some(base) = row.base_content {
+            content = Some(base);
+        } else {
+            let Some(current) = content else {
+                return Ok(false);
+            };
+            let changes: Vec<TextChange> =
+                serde_json::from_str(&row.diff_json).map_err(|_| HistoryError::ChainCorrupt)?;
+            content = diff::apply_all(&current, &changes);
+        }
+        let Some(current) = content.as_ref() else {
+            return Ok(false);
+        };
+        if content_hash(current) != row.content_hash {
             return Ok(false);
         }
     }
@@ -1165,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn large_versions_fall_back_to_snapshot_checkpoints() {
+    fn large_versions_use_a_diff_not_a_full_snapshot() {
         let project = TempProject::new();
         let big = "x".repeat(1_100_000) + "\n";
         project.write("translations/big.md", &big);
@@ -1173,8 +1187,10 @@ mod tests {
         assert!(base.is_base);
         let big_next = big.clone() + "extra\n";
         project.overwrite("translations/big.md", &big, &big_next);
-        let version = create_version(&project.project, "translations/big.md", "snapshot").unwrap();
+        let version =
+            create_version(&project.project, "translations/big.md", "large diff").unwrap();
         assert!(!version.is_base);
+        assert!(!version.changes.is_empty());
         assert!(verify_history(&project.project, "translations/big.md").unwrap());
         assert_eq!(
             list_versions(&project.project, "translations/big.md")

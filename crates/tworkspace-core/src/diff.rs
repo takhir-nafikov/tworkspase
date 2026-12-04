@@ -3,6 +3,8 @@ use similar::{DiffOp, TextDiff};
 
 pub const MAX_DIFF_BYTES: usize = 1_000_000;
 pub const MAX_DIFF_CHANGES: usize = 1_000;
+pub const MAX_LARGE_DIFF_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_LARGE_DIFF_CHANGES: usize = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TextChange {
@@ -47,7 +49,26 @@ fn line_starts(lines: &[&str]) -> Vec<usize> {
 
 /// Produces line-oriented changes with UTF-16 offsets suitable for CodeMirror.
 pub fn line_changes(original: &str, revised: &str) -> Result<Vec<TextChange>, DiffError> {
-    if original.len() > MAX_DIFF_BYTES || revised.len() > MAX_DIFF_BYTES {
+    line_changes_with_limits(original, revised, MAX_DIFF_BYTES, MAX_DIFF_CHANGES)
+}
+
+/// History diff with a larger budget; AI selection/editor diff uses the small one.
+pub fn large_line_changes(original: &str, revised: &str) -> Result<Vec<TextChange>, DiffError> {
+    line_changes_with_limits(
+        original,
+        revised,
+        MAX_LARGE_DIFF_BYTES,
+        MAX_LARGE_DIFF_CHANGES,
+    )
+}
+
+fn line_changes_with_limits(
+    original: &str,
+    revised: &str,
+    max_bytes: usize,
+    max_changes: usize,
+) -> Result<Vec<TextChange>, DiffError> {
+    if original.len() > max_bytes || revised.len() > max_bytes {
         return Err(error("diff_too_large"));
     }
     let old_lines = original.split_inclusive('\n').collect::<Vec<_>>();
@@ -67,7 +88,7 @@ pub fn line_changes(original: &str, revised: &str) -> Result<Vec<TextChange>, Di
         if old_text == new_text {
             continue;
         }
-        if changes.len() >= MAX_DIFF_CHANGES {
+        if changes.len() >= max_changes {
             return Err(error("diff_too_many_changes"));
         }
         changes.push(TextChange {
@@ -113,7 +134,7 @@ pub fn apply_all(original: &str, changes: &[TextChange]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_all, line_changes, TextChange};
+    use super::{apply_all, large_line_changes, line_changes, TextChange};
 
     fn change(
         id: usize,
@@ -201,5 +222,16 @@ mod tests {
             line_changes(&original, "").unwrap_err().code,
             "diff_too_large"
         );
+    }
+
+    #[test]
+    fn history_diff_allows_large_text() {
+        let original = "a".repeat(super::MAX_DIFF_BYTES + 1) + "\n";
+        let revised = original.clone() + "b\n";
+        assert_eq!(
+            line_changes(&original, &revised).unwrap_err().code,
+            "diff_too_large"
+        );
+        assert_eq!(large_line_changes(&original, &revised).unwrap().len(), 1);
     }
 }

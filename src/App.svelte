@@ -118,6 +118,7 @@
   let historyExitError = $state('');
   let historyExitPolicy = $state<HistoryExitPolicy>('ask');
   let allowWindowClose = false;
+  let closeHandled = false;
   let linkHoverTimer: ReturnType<typeof setTimeout> | undefined;
   let lastLinkKey = '';
   const linkedPaths = new Set<string>();
@@ -320,6 +321,7 @@
     if (code === 'export_destination_exists') return t('exportDestinationExists');
     if (code === 'invalid_archive') return t('importInvalidArchive');
     if (code === 'archive_limit_exceeded') return t('importArchiveLimit');
+    if (code === 'document_too_large') return t('documentTooLarge');
     if (code === 'unsupported_format') return t('documentUnsupported');
     return t('documentError');
   }
@@ -1888,6 +1890,8 @@
   }
 
   async function handleWindowClose(appWindow: ReturnType<typeof getCurrentWindow>) {
+    if (closeHandled) return;
+    closeHandled = true;
     if (!projectSummary) { allowWindowClose = true; await appWindow.close(); return; }
     await Promise.all([...documentPanels].map((panel) => panel.flushSave().catch(() => undefined)));
     if ([...documentPanels].some((panel) => panel.hasUnsavedChanges())) {
@@ -1959,6 +1963,7 @@
   }
 
   function cancelHistoryExit() {
+    closeHandled = false;
     historyExitOpen = false;
     historyExitBusy = false;
     historyExitError = '';

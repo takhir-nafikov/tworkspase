@@ -9,6 +9,8 @@ use std::time::UNIX_EPOCH;
 
 const SESSION_SCHEMA_VERSION: u32 = 1;
 const MAX_PANELS: usize = 8;
+pub const MAX_TEXT_DOCUMENT_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_BINARY_DOCUMENT_BYTES: u64 = 100 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
@@ -26,6 +28,7 @@ pub enum DocumentError {
     ArchiveLimitExceeded,
     ProjectLocked,
     InvalidSession,
+    TooLarge,
     Io,
 }
 
@@ -45,6 +48,7 @@ impl fmt::Display for DocumentError {
             Self::ArchiveLimitExceeded => "archive_limit_exceeded",
             Self::ProjectLocked => "project_write_locked",
             Self::InvalidSession => "invalid_session",
+            Self::TooLarge => "document_too_large",
             Self::Io => "document_io_error",
         })
     }
@@ -216,6 +220,9 @@ pub fn read_project_binary_document(
 ) -> Result<Vec<u8>, DocumentError> {
     let root = project_root(project_path)?;
     let path = resolve_binary_document_path(&root, relative_path)?;
+    if fs::metadata(&path).map_err(map_io)?.len() > MAX_BINARY_DOCUMENT_BYTES {
+        return Err(DocumentError::TooLarge);
+    }
     fs::read(path).map_err(map_io)
 }
 
@@ -261,6 +268,9 @@ pub fn read_document(
 ) -> Result<DocumentData, DocumentError> {
     let root = project_root(project_path)?;
     let path = resolve_document_path(&root, relative_path, false)?;
+    if fs::metadata(&path).map_err(map_io)?.len() > MAX_TEXT_DOCUMENT_BYTES {
+        return Err(DocumentError::TooLarge);
+    }
     let bytes = fs::read(&path).map_err(map_io)?;
     let content = String::from_utf8(bytes).map_err(|_| DocumentError::InvalidUtf8)?;
     let modified_unix_ms = modified_unix_ms(&path)?;
@@ -285,7 +295,14 @@ pub fn write_document(
 ) -> Result<DocumentData, DocumentError> {
     let root = project_root(project_path)?;
     let path = resolve_document_path(&root, relative_path, true)?;
+    if content.len() as u64 > MAX_TEXT_DOCUMENT_BYTES {
+        return Err(DocumentError::TooLarge);
+    }
     let lock = project_write_lock(&root)?;
+    if fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_TEXT_DOCUMENT_BYTES) {
+        drop(lock);
+        return Err(DocumentError::TooLarge);
+    }
     let actual = match fs::read(&path) {
         Ok(bytes) => Some(String::from_utf8(bytes).map_err(|_| DocumentError::InvalidUtf8)?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -979,6 +996,30 @@ mod tests {
         ));
         write_document(&project.0, path, Some(&saved.content), "second").unwrap();
         assert_eq!(read_document(&project.0, path).unwrap().content, "second");
+    }
+
+    #[test]
+    fn rejects_documents_over_size_limits() {
+        let project = TestProject::new();
+        let text_path = project.0.join("translations/large.md");
+        File::create(&text_path)
+            .unwrap()
+            .set_len(MAX_TEXT_DOCUMENT_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            read_document(&project.0, "translations/large.md"),
+            Err(DocumentError::TooLarge)
+        ));
+
+        let binary_path = project.0.join("originals/large.pdf");
+        File::create(&binary_path)
+            .unwrap()
+            .set_len(MAX_BINARY_DOCUMENT_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            read_project_binary_document(&project.0, "originals/large.pdf"),
+            Err(DocumentError::TooLarge)
+        ));
     }
 
     #[test]

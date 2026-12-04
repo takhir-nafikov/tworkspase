@@ -118,6 +118,7 @@
   "documentConflict": "The file changed outside T Workspace. Your edits are preserved as a recovery draft.",
   "documentUnavailable": "This file is unavailable in the project.",
   "documentAlreadyExists": "A document with this name already exists.",
+  "documentTooLarge": "The document is too large to open in the app.",
   "documentUnsupported": "This file type is not available in this stage.",
   "recoveryTitle": "Recovered draft",
   "recoveryPrompt": "A recovery draft exists for {path}. Restore it?",

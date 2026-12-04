@@ -14,6 +14,7 @@ use uuid::Uuid;
 const DB_RELATIVE_PATH: &str = ".workspace/history.sqlite";
 const SCHEMA_VERSION: i64 = 2;
 const MAX_COMMENT_CHARS: usize = 2_000;
+pub const MAX_VERSIONS_PER_DOCUMENT: i64 = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocumentRecord {
@@ -42,6 +43,7 @@ pub struct PendingHistoryDocument {
     pub document_id: String,
     pub added: usize,
     pub removed: usize,
+    pub at_limit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,6 +109,7 @@ pub enum HistoryError {
     LinkSelf,
     LinkExists,
     LinkMissing,
+    VersionLimit,
     UnsupportedSchema,
 }
 
@@ -127,6 +130,7 @@ impl fmt::Display for HistoryError {
             Self::LinkSelf => formatter.write_str("history_link_self"),
             Self::LinkExists => formatter.write_str("history_link_exists"),
             Self::LinkMissing => formatter.write_str("history_link_missing"),
+            Self::VersionLimit => formatter.write_str("history_version_limit"),
             Self::UnsupportedSchema => formatter.write_str("history_schema_unsupported"),
         }
     }
@@ -458,10 +462,58 @@ fn version_summary(row: VersionRow) -> Result<VersionSummary, HistoryError> {
     })
 }
 
+fn version_count(connection: &Connection, document_id: &str) -> Result<i64, HistoryError> {
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM document_versions WHERE document_id=?1",
+            [document_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| HistoryError::Io)
+}
+
+fn prune_oldest_version(connection: &Connection, document_id: &str) -> Result<(), HistoryError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id FROM document_versions WHERE document_id=?1 ORDER BY sequence ASC LIMIT 2",
+        )
+        .map_err(|_| HistoryError::Io)?;
+    let ids = statement
+        .query_map([document_id], |row| row.get::<_, String>(0))
+        .map_err(|_| HistoryError::Io)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| HistoryError::Io)?;
+    let [oldest, second] = ids.as_slice() else {
+        return Err(HistoryError::ChainCorrupt);
+    };
+    // Promote the next version to a checkpoint before dropping the oldest one.
+    let content = load_content(connection, second)?;
+    let hash = content_hash(&content);
+    connection
+        .execute(
+            "UPDATE document_versions SET parent_id=NULL, base_content=?2, diff_json='[]', content_hash=?3 WHERE id=?1",
+            params![second, content, hash],
+        )
+        .map_err(|_| HistoryError::Io)?;
+    connection
+        .execute("DELETE FROM document_versions WHERE id=?1", [oldest])
+        .map_err(|_| HistoryError::Io)?;
+    Ok(())
+}
+
 pub fn create_version(
     project_path: &Path,
     relative_path: &str,
     comment: &str,
+) -> Result<VersionSummary, HistoryError> {
+    create_version_with_options(project_path, relative_path, comment, false)
+}
+
+pub fn create_version_with_options(
+    project_path: &Path,
+    relative_path: &str,
+    comment: &str,
+    prune_oldest: bool,
 ) -> Result<VersionSummary, HistoryError> {
     if !is_history_document(relative_path) {
         return Err(HistoryError::InvalidDocument);
@@ -496,6 +548,14 @@ pub fn create_version(
             }
         }
     };
+    if version_count(&transaction, &document.id)? >= MAX_VERSIONS_PER_DOCUMENT {
+        if !prune_oldest {
+            return Err(HistoryError::VersionLimit);
+        }
+        while version_count(&transaction, &document.id)? >= MAX_VERSIONS_PER_DOCUMENT {
+            prune_oldest_version(&transaction, &document.id)?;
+        }
+    }
     let id = Uuid::new_v4().to_string();
     let created = now_ms();
     let hash = content_hash(&content);
@@ -572,11 +632,12 @@ pub fn restore_version(
         });
     }
     drop(connection);
-    let safety_version_id = match create_version(project_path, relative_path, "Before restore") {
-        Ok(version) => Some(version.id),
-        Err(HistoryError::EmptyDiff) => None,
-        Err(error) => return Err(error),
-    };
+    let safety_version_id =
+        match create_version_with_options(project_path, relative_path, "Before restore", true) {
+            Ok(version) => Some(version.id),
+            Err(HistoryError::EmptyDiff) => None,
+            Err(error) => return Err(error),
+        };
     let written = documents::write_document(project_path, relative_path, Some(&current), &target)
         .map_err(|_| HistoryError::Conflict)?;
     Ok(RestoreResult {
@@ -634,11 +695,13 @@ pub fn pending_documents(project_path: &Path) -> Result<Vec<PendingHistoryDocume
                 }
             }
         };
+        let at_limit = version_count(&connection, &document_id)? >= MAX_VERSIONS_PER_DOCUMENT;
         pending.push(PendingHistoryDocument {
             relative_path,
             document_id,
             added,
             removed,
+            at_limit,
         });
     }
     Ok(pending)
@@ -648,10 +711,11 @@ pub fn create_versions(
     project_path: &Path,
     relative_paths: &[String],
     comment: &str,
+    prune_oldest: bool,
 ) -> Result<usize, HistoryError> {
     let mut created = 0;
     for relative_path in relative_paths {
-        match create_version(project_path, relative_path, comment) {
+        match create_version_with_options(project_path, relative_path, comment, prune_oldest) {
             Ok(_) => created += 1,
             Err(HistoryError::EmptyDiff) => continue,
             Err(error) => return Err(error),
@@ -1028,9 +1092,10 @@ pub fn verify_history(project_path: &Path, relative_path: &str) -> Result<bool, 
 #[cfg(test)]
 mod tests {
     use super::{
-        block_links, create_document_link, create_version, delete_document_link, document_for_path,
-        document_links, link_target_at, list_versions, pending_documents, restore_version,
-        sync_documents, update_block_link, verify_history, HistoryError,
+        block_links, create_document_link, create_version, create_version_with_options,
+        delete_document_link, document_for_path, document_links, link_target_at, list_versions,
+        pending_documents, restore_version, sync_documents, update_block_link, verify_history,
+        HistoryError, MAX_VERSIONS_PER_DOCUMENT,
     };
     use crate::documents::write_document;
     use crate::project::{FileSystemProjectRepository, ProjectRepository};
@@ -1205,6 +1270,35 @@ PRAGMA user_version = 1;",
             )
             .unwrap();
         assert_eq!(has_hash, 0);
+    }
+
+    #[test]
+    fn version_limit_requires_pruning_and_keeps_the_chain_valid() {
+        let project = TempProject::new();
+        project.write("translations/limited.md", "v0\n");
+        create_version(&project.project, "translations/limited.md", "base").unwrap();
+        let mut previous = "v0\n".to_string();
+        for index in 1..MAX_VERSIONS_PER_DOCUMENT {
+            let next = format!("v{index}\n");
+            project.overwrite("translations/limited.md", &previous, &next);
+            create_version(&project.project, "translations/limited.md", "change").unwrap();
+            previous = next;
+        }
+        let next = "last\n";
+        project.overwrite("translations/limited.md", &previous, next);
+        assert!(matches!(
+            create_version(&project.project, "translations/limited.md", "limit"),
+            Err(HistoryError::VersionLimit)
+        ));
+        create_version_with_options(&project.project, "translations/limited.md", "prune", true)
+            .unwrap();
+        assert_eq!(
+            list_versions(&project.project, "translations/limited.md")
+                .unwrap()
+                .len() as i64,
+            MAX_VERSIONS_PER_DOCUMENT
+        );
+        assert!(verify_history(&project.project, "translations/limited.md").unwrap());
     }
 
     #[test]

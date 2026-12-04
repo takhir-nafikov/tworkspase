@@ -100,6 +100,8 @@
   let historyBusy = $state(false);
   let historyError = $state('');
   let historyNotice = $state('');
+  let historyLimitWarning = $state(false);
+  let pendingHistoryRestore = $state<VersionSummary | null>(null);
   let linkDialogOpen = $state(false);
   let linkPath = $state('');
   let links = $state<DocumentLink[]>([]);
@@ -195,7 +197,7 @@
   type ProjectSettings = { schema_version: number; reader_font_size_px: number | null; ai_prompts?: AiPromptTemplate[]; history_exit_policy?: HistoryExitPolicy };
   type DocumentRecord = { id: string; relative_path: string; status: string; created_unix_ms: number; updated_unix_ms: number };
   type VersionSummary = { id: string; document_id: string; parent_id: string | null; comment: string; created_unix_ms: number; content_hash: string; is_base: boolean; changes: TextChange[] };
-  type PendingHistoryDocument = { relative_path: string; document_id: string; added: number; removed: number };
+  type PendingHistoryDocument = { relative_path: string; document_id: string; added: number; removed: number; at_limit: boolean };
   type DocumentLink = { id: string; source_document_id: string; target_document_id: string; source_path: string; target_path: string; created_unix_ms: number };
   type BlockLink = { id: number; link_id: string; source_start: number; source_end: number; target_start: number; target_end: number; confidence: number; origin: string };
   type LinkTarget = { target_path: string; target_start: number; target_end: number; confidence: number; origin: string };
@@ -1726,10 +1728,12 @@
     historyComment = '';
     historyError = '';
     historyNotice = '';
+    historyLimitWarning = false;
+    pendingHistoryRestore = null;
     void loadHistoryVersions();
   }
 
-  async function createHistoryVersion() {
+  async function createHistoryVersion(pruneOldest = false) {
     if (!projectSummary || !historyPath) return;
     historyBusy = true;
     historyError = '';
@@ -1738,12 +1742,37 @@
       const panel = findDocumentPanel(historyPath);
       await panel?.flushSave();
       if (panel?.hasUnsavedChanges()) { historyError = t('historyUnsaved'); return; }
-      await invoke('history_create_version', { projectPath: projectSummary.path, relativePath: historyPath, comment: historyComment });
+      await invoke('history_create_version', { projectPath: projectSummary.path, relativePath: historyPath, comment: historyComment, pruneOldest });
       historyComment = '';
-      historyNotice = t('historyVersionCreated');
+      historyLimitWarning = false;
+      pendingHistoryRestore = null;
+      historyNotice = pruneOldest ? t('historyVersionCreatedPruned') : t('historyVersionCreated');
       await loadHistoryVersions();
-    } catch (error) { historyError = historyErrorText(error); }
+    } catch (error) {
+      if (!pruneOldest && String(error).includes('history_version_limit')) {
+        historyLimitWarning = true;
+        pendingHistoryRestore = null;
+      } else {
+        historyError = historyErrorText(error);
+      }
+    }
     finally { historyBusy = false; }
+  }
+
+  async function confirmHistoryLimit() {
+    if (pendingHistoryRestore) {
+      const version = pendingHistoryRestore;
+      pendingHistoryRestore = null;
+      historyLimitWarning = false;
+      await restoreHistoryVersion(version, true);
+    } else {
+      await createHistoryVersion(true);
+    }
+  }
+
+  function cancelHistoryLimit() {
+    historyLimitWarning = false;
+    pendingHistoryRestore = null;
   }
 
   function refreshDocumentPanel(path: string) {
@@ -1752,8 +1781,13 @@
     }
   }
 
-  async function restoreHistoryVersion(version: VersionSummary) {
+  async function restoreHistoryVersion(version: VersionSummary, confirmed = false) {
     if (!projectSummary || !historyPath) return;
+    if (!confirmed && historyVersions.length >= 50) {
+      pendingHistoryRestore = version;
+      historyLimitWarning = true;
+      return;
+    }
     historyBusy = true;
     historyError = '';
     historyNotice = '';
@@ -1763,6 +1797,8 @@
       if (panel?.hasUnsavedChanges()) { historyError = t('historyUnsaved'); return; }
       const result = await invoke<RestoreResult>('history_restore_version', { projectPath: projectSummary.path, relativePath: historyPath, versionId: version.id });
       historyNotice = result.changed ? t('historyRestored') : t('historyAlreadyCurrent');
+      historyLimitWarning = false;
+      pendingHistoryRestore = null;
       refreshDocumentPanel(historyPath);
       await loadHistoryVersions();
     } catch (error) { historyError = historyErrorText(error); }
@@ -1908,9 +1944,9 @@
       historyExitComment = '';
       historyExitRemember = false;
       historyExitError = '';
-      if (historyExitPolicy === 'always') {
+      if (historyExitPolicy === 'always' && !pending.some((item) => item.at_limit)) {
         try {
-          await invoke('history_create_versions', { projectPath: projectSummary.path, relativePaths: pending.map((item) => item.relative_path), comment: '' });
+          await invoke('history_create_versions', { projectPath: projectSummary.path, relativePaths: pending.map((item) => item.relative_path), comment: '', pruneOldest: false });
           allowWindowClose = true;
           await appWindow.close();
         } catch (error) {
@@ -1953,6 +1989,7 @@
         projectPath: projectSummary.path,
         relativePaths: historyExitPending.map((item) => item.relative_path),
         comment: historyExitComment,
+        pruneOldest: historyExitPending.some((item) => item.at_limit),
       });
       if (historyExitRemember) await rememberExitPolicy('always');
       allowWindowClose = true;
@@ -2650,6 +2687,10 @@
         </div>
         {#if historyError}<p class="project-error" role="alert">{historyError}</p>{/if}
         {#if historyNotice}<p class="translation-notice" role="status">{historyNotice}</p>{/if}
+        {#if historyLimitWarning}
+          <p class="project-error" role="alert">{t('historyLimitWarning').replace('{limit}', '50')}</p>
+          <div class="translation-config-actions"><button class="toolbar-action" type="button" onclick={() => void confirmHistoryLimit()} disabled={historyBusy}>{t('historyLimitConfirm')}</button><button class="toolbar-action" type="button" onclick={cancelHistoryLimit} disabled={historyBusy}>{t('cancel')}</button></div>
+        {/if}
         {#if historyVersions.length}
           <div class="history-version-list">
             {#each historyVersions as version (version.id)}
@@ -2723,6 +2764,9 @@
       <dialog open class="export-dialog history-dialog" aria-labelledby="history-exit-title" onkeydown={(event) => { if (event.key === 'Escape' && !historyExitBusy) cancelHistoryExit(); }}>
         <div class="translation-heading"><h2 id="history-exit-title">{t('historyExitTitle')}</h2></div>
         {#if historyExitError}<p class="project-error" role="alert">{historyExitError}</p>{/if}
+        {#if historyExitPending.some((item) => item.at_limit)}
+          <p class="project-error" role="alert">{t('historyLimitWarning').replace('{limit}', '50')}</p>
+        {/if}
         {#if historyExitPending.length}
           <p class="translation-notice">{t('historyExitChanged')}</p>
           <div class="history-pending-list">

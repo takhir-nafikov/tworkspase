@@ -26,9 +26,15 @@ pub fn history_create_version(
     project_path: String,
     relative_path: String,
     comment: String,
+    prune_oldest: bool,
 ) -> Result<VersionSummary, String> {
-    history::create_version(Path::new(&project_path), &relative_path, &comment)
-        .map_err(history_error)
+    history::create_version_with_options(
+        Path::new(&project_path),
+        &relative_path,
+        &comment,
+        prune_oldest,
+    )
+    .map_err(history_error)
 }
 
 #[tauri::command]
@@ -53,9 +59,15 @@ pub fn history_create_versions(
     project_path: String,
     relative_paths: Vec<String>,
     comment: String,
+    prune_oldest: bool,
 ) -> Result<usize, String> {
-    history::create_versions(Path::new(&project_path), &relative_paths, &comment)
-        .map_err(history_error)
+    history::create_versions(
+        Path::new(&project_path),
+        &relative_paths,
+        &comment,
+        prune_oldest,
+    )
+    .map_err(history_error)
 }
 
 #[tauri::command]
